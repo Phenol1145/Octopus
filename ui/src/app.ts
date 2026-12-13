@@ -4,8 +4,11 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
+type TabKey = 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage';
+
 interface DashboardState {
   nodes: any[];
+  providers: any[];
   telemetry: Record<string, any>;
   jobs: any[];
   cost: any;
@@ -17,11 +20,235 @@ interface DashboardState {
   bridge?: { url?: string; port?: number; token?: string; running?: boolean };
 }
 
+interface NodeFormState {
+  provider: string;
+  ssh_command: string;
+  host: string;
+  port: string;
+  user: string;
+  node_id: string;
+  identity_file: string;
+  password_env_var: string;
+  proxy_jump: string;
+  role: string;
+  workdir: string;
+  hourly_rate: string;
+  currency: string;
+  billing_mode: string;
+  budget_limit: string;
+  auto_shutdown_on_idle: boolean;
+}
+
+interface ProviderFormState {
+  editingExisting: boolean;
+  provider_id: string;
+  display_name: string;
+  category: string;
+  form_mode: string;
+  host_patterns: string;
+  default_user: string;
+  default_port: string;
+  default_auth_type: string;
+  default_identity_file: string;
+  default_password_env_var: string;
+  default_proxy_jump: string;
+  default_workdir: string;
+  default_slurm_partition: string;
+  default_slurm_account: string;
+  default_currency: string;
+  default_billing_mode: string;
+  default_hourly_rate: string;
+  default_stopped_storage_hourly_rate: string;
+  provider_budget_limit: string;
+  default_auto_shutdown_on_idle: boolean;
+  apply_to_existing_nodes: boolean;
+}
+
+const FALLBACK_PROVIDERS: any[] = [
+  {
+    provider_id: 'autodl',
+    display_name: 'AutoDL 算力云',
+    builtin: true,
+    category: 'rental',
+    form_mode: 'rental_password',
+    host_patterns: ['*.seetacloud.com', '*.autodl.com'],
+    default_role: 'direct',
+    default_user: 'root',
+    default_port: 22,
+    default_auth_type: 'password_env',
+    default_password_env_var: 'OCTOPUS_AUTODL_PASS',
+    default_workdir: '/root/autodl-tmp',
+    default_currency: 'CNY',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: 2.3,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: true,
+  },
+  {
+    provider_id: 'runpod',
+    display_name: 'RunPod',
+    builtin: true,
+    category: 'rental',
+    form_mode: 'rental_key',
+    host_patterns: ['*.runpod.io'],
+    default_role: 'direct',
+    default_user: 'root',
+    default_port: 22,
+    default_auth_type: 'key',
+    default_identity_file: '~/.ssh/id_ed25519',
+    default_workdir: '/workspace',
+    default_currency: 'USD',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: 0.44,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: false,
+  },
+  {
+    provider_id: 'vastai',
+    display_name: 'Vast.ai',
+    builtin: true,
+    category: 'rental',
+    form_mode: 'rental_key',
+    host_patterns: ['*.vast.ai'],
+    default_role: 'direct',
+    default_user: 'root',
+    default_port: 22,
+    default_auth_type: 'key',
+    default_identity_file: '~/.ssh/id_ed25519',
+    default_workdir: '/workspace',
+    default_currency: 'USD',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: 0.36,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: false,
+  },
+  {
+    provider_id: 'lambda',
+    display_name: 'Lambda Cloud',
+    builtin: true,
+    category: 'cloud',
+    form_mode: 'rental_key',
+    host_patterns: ['*.lambdalabs.com', '*.lambda.ai'],
+    default_role: 'direct',
+    default_user: 'ubuntu',
+    default_port: 22,
+    default_auth_type: 'key',
+    default_identity_file: '~/.ssh/id_ed25519',
+    default_workdir: '~/workspace',
+    default_currency: 'USD',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: 1.29,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: false,
+  },
+  {
+    provider_id: 'slurm',
+    display_name: '高校 / 超算 Slurm 集群',
+    builtin: true,
+    category: 'slurm',
+    form_mode: 'slurm_cluster',
+    host_patterns: ['*.edu.cn', '*.edu', '*slurm*', '*hpc*'],
+    default_role: 'slurm_login',
+    default_user: 'student',
+    default_port: 22,
+    default_auth_type: 'key',
+    default_identity_file: '~/.ssh/id_ed25519',
+    default_workdir: '~/workspace',
+    default_slurm_partition: 'gpu',
+    default_slurm_account: '',
+    default_currency: 'CNY',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: 0.0,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: false,
+  },
+  {
+    provider_id: 'custom',
+    display_name: '通用 OpenSSH / 自建主机',
+    builtin: true,
+    category: 'self_hosted',
+    form_mode: 'direct_ssh',
+    host_patterns: [],
+    default_role: 'direct',
+    default_user: 'root',
+    default_port: 22,
+    default_auth_type: 'key',
+    default_identity_file: '',
+    default_workdir: '~/workspace',
+    default_currency: 'CNY',
+    default_billing_mode: 'per_instance',
+    default_hourly_rate: 0.0,
+    default_stopped_storage_hourly_rate: 0.0,
+    provider_budget_limit: null,
+    default_auto_shutdown_on_idle: false,
+  },
+];
+
+function createDefaultNodeForm(): NodeFormState {
+  const p = FALLBACK_PROVIDERS[0];
+  return {
+    provider: p.provider_id,
+    ssh_command: '',
+    host: '',
+    port: String(p.default_port ?? 22),
+    user: p.default_user || 'root',
+    node_id: '',
+    identity_file: p.default_identity_file || '',
+    password_env_var: p.default_password_env_var || '',
+    proxy_jump: p.default_proxy_jump || '',
+    role: p.default_role || 'direct',
+    workdir: p.default_workdir || '/root/autodl-tmp',
+    hourly_rate: Number(p.default_hourly_rate ?? 2.3).toFixed(2),
+    currency: p.default_currency || 'CNY',
+    billing_mode: p.default_billing_mode || 'per_gpu',
+    budget_limit: '',
+    auto_shutdown_on_idle: Boolean(p.default_auto_shutdown_on_idle),
+  };
+}
+
+function createEmptyProviderForm(): ProviderFormState {
+  return {
+    editingExisting: false,
+    provider_id: '',
+    display_name: '',
+    category: 'rental',
+    form_mode: 'rental_password',
+    host_patterns: '',
+    default_user: 'root',
+    default_port: '22',
+    default_auth_type: 'password_env',
+    default_identity_file: '',
+    default_password_env_var: '',
+    default_proxy_jump: '',
+    default_workdir: '~/workspace',
+    default_slurm_partition: '',
+    default_slurm_account: '',
+    default_currency: 'CNY',
+    default_billing_mode: 'per_gpu',
+    default_hourly_rate: '0.00',
+    default_stopped_storage_hourly_rate: '0.00',
+    provider_budget_limit: '',
+    default_auto_shutdown_on_idle: false,
+    apply_to_existing_nodes: true,
+  };
+}
+
 const state: {
-  tab: 'nodes' | 'jobs' | 'cost' | 'storage';
+  tab: TabKey;
   loading: boolean;
   statusMsg: string;
   showAddNode: boolean;
+  nodeFormDirty: boolean;
+  nodeForm: NodeFormState;
+  providerFilter: string;
+  collapsedProviders: Record<string, boolean>;
+  showProviderForm: boolean;
+  providerForm: ProviderFormState;
   logTitle: string;
   logText: string;
   csvReport: string;
@@ -37,6 +264,12 @@ const state: {
   loading: false,
   statusMsg: '',
   showAddNode: false,
+  nodeFormDirty: false,
+  nodeForm: createDefaultNodeForm(),
+  providerFilter: 'all',
+  collapsedProviders: {},
+  showProviderForm: false,
+  providerForm: createEmptyProviderForm(),
   logTitle: '',
   logText: '',
   csvReport: '',
@@ -48,9 +281,19 @@ const state: {
   estHours: 4,
   data: {
     nodes: [],
+    providers: [],
     telemetry: {},
     jobs: [],
-    cost: { totals_by_currency: {}, by_node: {}, by_project: {}, sessions: [], budget_alerts: [], active_session_count: 0 },
+    cost: {
+      totals_by_currency: {},
+      by_node: {},
+      by_project: {},
+      by_provider: {},
+      sessions: [],
+      budget_alerts: [],
+      provider_budget_alerts: [],
+      active_session_count: 0,
+    },
     catalog: {},
     storage_profiles: [],
     tunnels: [],
@@ -59,7 +302,7 @@ const state: {
   },
 };
 
-const app = new App({ name: 'Octopus Compute', version: '0.1.0' }, {});
+const app = new App({ name: 'Octopus Compute', version: '0.2.0' }, {});
 let canMessage = false;
 let canContext = false;
 
@@ -75,9 +318,266 @@ function currencySymbol(cur: string): string {
   return cur?.toUpperCase() === 'USD' ? '$' : '¥';
 }
 
+function getEffectiveProviders(): any[] {
+  return Array.isArray(state.data.providers) && state.data.providers.length > 0
+    ? state.data.providers
+    : FALLBACK_PROVIDERS;
+}
+
+function getProviderById(providerId: string): any | undefined {
+  const pid = (providerId || '').trim();
+  return (
+    getEffectiveProviders().find((p: any) => p.provider_id === pid) ||
+    FALLBACK_PROVIDERS.find((p: any) => p.provider_id === pid)
+  );
+}
+
+function getProviderDisplayName(providerId: string): string {
+  const p = getProviderById(providerId);
+  return p?.display_name || providerId || 'custom';
+}
+
+function categoryLabel(cat: string): string {
+  switch (cat) {
+    case 'rental':
+      return '租赁算力 (rental)';
+    case 'slurm':
+      return '高校/超算 (slurm)';
+    case 'self_hosted':
+      return '自建机房 (self_hosted)';
+    case 'cloud':
+      return '公有云 (cloud)';
+    default:
+      return cat || 'custom';
+  }
+}
+
+function formModeLabel(mode: string): string {
+  switch (mode) {
+    case 'rental_password':
+      return '租赁密码直连';
+    case 'rental_key':
+      return '租赁密钥直连';
+    case 'slurm_cluster':
+      return '高校Slurm跳板集群';
+    case 'direct_ssh':
+      return '通用OpenSSH主机';
+    default:
+      return mode || 'direct_ssh';
+  }
+}
+
+function applyProviderToNodeForm(providerId: string, resetConnectionInputs = false) {
+  const p = getProviderById(providerId) || FALLBACK_PROVIDERS[FALLBACK_PROVIDERS.length - 1];
+  const inferredRole =
+    p.default_role ||
+    (p.form_mode === 'slurm_cluster' || p.category === 'slurm' ? 'slurm_login' : 'direct');
+  const nextMode = p.form_mode || 'direct_ssh';
+
+  let nextSsh = resetConnectionInputs ? '' : state.nodeForm.ssh_command;
+  let nextHost = resetConnectionInputs ? '' : state.nodeForm.host;
+  if (!resetConnectionInputs) {
+    if (nextMode === 'slurm_cluster' && !nextHost && nextSsh) {
+      nextHost = nextSsh;
+      nextSsh = '';
+    } else if ((nextMode === 'rental_password' || nextMode === 'rental_key') && !nextSsh && nextHost) {
+      nextSsh = nextHost;
+      nextHost = '';
+    }
+  }
+
+  state.nodeForm = {
+    provider: p.provider_id || providerId || 'custom',
+    ssh_command: nextSsh,
+    host: nextHost,
+    port: String(p.default_port ?? 22),
+    user: p.default_user || 'root',
+    node_id: resetConnectionInputs ? '' : state.nodeForm.node_id,
+    identity_file: p.default_identity_file || '',
+    password_env_var: p.default_password_env_var || '',
+    proxy_jump: p.default_proxy_jump || '',
+    role: inferredRole,
+    workdir: p.default_workdir || '~/workspace',
+    hourly_rate: Number(p.default_hourly_rate ?? 0).toFixed(2),
+    currency: (p.default_currency || 'CNY').toUpperCase(),
+    billing_mode: p.default_billing_mode || 'per_gpu',
+    budget_limit: resetConnectionInputs ? '' : state.nodeForm.budget_limit,
+    auto_shutdown_on_idle: Boolean(p.default_auto_shutdown_on_idle),
+  };
+}
+
+function populateProviderForm(p: any) {
+  state.providerForm = {
+    editingExisting: true,
+    provider_id: p.provider_id || '',
+    display_name: p.display_name || '',
+    category: p.category || 'rental',
+    form_mode: p.form_mode || 'direct_ssh',
+    host_patterns: Array.isArray(p.host_patterns) ? p.host_patterns.join(', ') : String(p.host_patterns || ''),
+    default_user: p.default_user || 'root',
+    default_port: String(p.default_port ?? 22),
+    default_auth_type: p.default_auth_type || 'key',
+    default_identity_file: p.default_identity_file || '',
+    default_password_env_var: p.default_password_env_var || '',
+    default_proxy_jump: p.default_proxy_jump || '',
+    default_workdir: p.default_workdir || '~/workspace',
+    default_slurm_partition: p.default_slurm_partition || '',
+    default_slurm_account: p.default_slurm_account || '',
+    default_currency: (p.default_currency || 'CNY').toUpperCase(),
+    default_billing_mode: p.default_billing_mode || 'per_gpu',
+    default_hourly_rate: Number(p.default_hourly_rate ?? 0).toFixed(2),
+    default_stopped_storage_hourly_rate: Number(p.default_stopped_storage_hourly_rate ?? 0).toFixed(2),
+    provider_budget_limit:
+      p.provider_budget_limit !== null && p.provider_budget_limit !== undefined && p.provider_budget_limit !== ''
+        ? String(p.provider_budget_limit)
+        : '',
+    default_auto_shutdown_on_idle: Boolean(p.default_auto_shutdown_on_idle),
+    apply_to_existing_nodes: false,
+  };
+}
+
+interface CurrencyBucket {
+  total_cost: number;
+  active_cost: number;
+  idle_cost: number;
+  current_burn_rate_per_hour: number;
+  total_hours: number;
+  idle_hours: number;
+}
+
+function emptyBucket(): CurrencyBucket {
+  return {
+    total_cost: 0,
+    active_cost: 0,
+    idle_cost: 0,
+    current_burn_rate_per_hour: 0,
+    total_hours: 0,
+    idle_hours: 0,
+  };
+}
+
+function extractCurrencyMap(entry: any, fallbackCur = 'CNY'): Record<string, CurrencyBucket> {
+  if (!entry || typeof entry !== 'object') return {};
+  if (entry.totals_by_currency && typeof entry.totals_by_currency === 'object') {
+    const out: Record<string, CurrencyBucket> = {};
+    for (const [c, b] of Object.entries(entry.totals_by_currency as Record<string, any>)) {
+      if (b && typeof b === 'object') {
+        out[c.toUpperCase()] = {
+          total_cost: Number(b.total_cost || 0),
+          active_cost: Number(b.active_cost || 0),
+          idle_cost: Number(b.idle_cost || 0),
+          current_burn_rate_per_hour: Number(b.current_burn_rate_per_hour || 0),
+          total_hours: Number(b.total_hours || 0),
+          idle_hours: Number(b.idle_hours || 0),
+        };
+      }
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+  if (typeof entry.total_cost === 'number' && entry.currency && entry.currency !== 'MIXED') {
+    const cur = String(entry.currency || fallbackCur).toUpperCase();
+    return {
+      [cur]: {
+        total_cost: Number(entry.total_cost || 0),
+        active_cost: Number(entry.active_cost || 0),
+        idle_cost: Number(entry.idle_cost || 0),
+        current_burn_rate_per_hour: Number(entry.current_burn_rate_per_hour || 0),
+        total_hours: Number(entry.total_hours || 0),
+        idle_hours: Number(entry.idle_hours || 0),
+      },
+    };
+  }
+  const directOut: Record<string, CurrencyBucket> = {};
+  for (const [k, v] of Object.entries(entry)) {
+    if (v && typeof v === 'object' && typeof (v as any).total_cost === 'number') {
+      directOut[k.toUpperCase()] = {
+        total_cost: Number((v as any).total_cost || 0),
+        active_cost: Number((v as any).active_cost || 0),
+        idle_cost: Number((v as any).idle_cost || 0),
+        current_burn_rate_per_hour: Number((v as any).current_burn_rate_per_hour || 0),
+        total_hours: Number((v as any).total_hours || 0),
+        idle_hours: Number((v as any).idle_hours || 0),
+      };
+    }
+  }
+  return directOut;
+}
+
+function getProviderCurrencyMap(providerId: string): Record<string, CurrencyBucket> {
+  const byProv = state.data.cost?.by_provider;
+  if (byProv && typeof byProv === 'object' && byProv[providerId]) {
+    const provCur = getProviderById(providerId)?.default_currency || 'CNY';
+    return extractCurrencyMap(byProv[providerId], provCur);
+  }
+  // Fallback aggregation from cost.by_node for nodes belonging to this provider
+  const byNode = state.data.cost?.by_node || {};
+  const acc: Record<string, CurrencyBucket> = {};
+  for (const n of state.data.nodes) {
+    if ((n.provider || 'custom') !== providerId) continue;
+    const nodeEntry = byNode[n.node_id];
+    if (!nodeEntry) continue;
+    const nodeCurMap = extractCurrencyMap(nodeEntry, n.cost_policy?.currency || 'CNY');
+    for (const [cur, b] of Object.entries(nodeCurMap)) {
+      if (!acc[cur]) acc[cur] = emptyBucket();
+      acc[cur].total_cost += b.total_cost;
+      acc[cur].active_cost += b.active_cost;
+      acc[cur].idle_cost += b.idle_cost;
+      acc[cur].current_burn_rate_per_hour += b.current_burn_rate_per_hour;
+      acc[cur].total_hours += b.total_hours;
+      acc[cur].idle_hours += b.idle_hours;
+    }
+  }
+  return acc;
+}
+
+function getPrimaryBucketForCurrency(
+  curMap: Record<string, CurrencyBucket>,
+  preferredCur = 'CNY'
+): { currency: string; bucket: CurrencyBucket } {
+  const norm = (preferredCur || 'CNY').toUpperCase();
+  if (curMap[norm]) {
+    return { currency: norm, bucket: curMap[norm] };
+  }
+  const keys = Object.keys(curMap);
+  if (keys.length === 1) {
+    return { currency: keys[0], bucket: curMap[keys[0]] };
+  }
+  return { currency: norm, bucket: emptyBucket() };
+}
+
+function formatCurrencyMapShort(curMap: Record<string, CurrencyBucket>, defaultCur = 'CNY'): string {
+  const keys = Object.keys(curMap);
+  if (!keys.length) {
+    return `${currencySymbol(defaultCur)}0.00`;
+  }
+  return keys
+    .map((cur) => `${currencySymbol(cur)}${curMap[cur].total_cost.toFixed(2)}`)
+    .join(' + ');
+}
+
+function formatBurnRateShort(curMap: Record<string, CurrencyBucket>, defaultCur = 'CNY'): string {
+  const keys = Object.keys(curMap);
+  if (!keys.length) {
+    return `${currencySymbol(defaultCur)}0.00/h`;
+  }
+  return keys
+    .map((cur) => `${currencySymbol(cur)}${curMap[cur].current_burn_rate_per_hour.toFixed(2)}/h`)
+    .join(' + ');
+}
+
 function mergePayload(payload: any) {
   if (!payload || typeof payload !== 'object') return;
+  const hadProviders = state.data.providers.length > 0;
   if (Array.isArray(payload.nodes)) state.data.nodes = payload.nodes;
+  if (Array.isArray(payload.providers)) {
+    state.data.providers = payload.providers;
+    if (!hadProviders && payload.providers.length > 0 && !state.nodeFormDirty) {
+      const targetId = payload.providers.some((p: any) => p.provider_id === state.nodeForm.provider)
+        ? state.nodeForm.provider
+        : payload.providers[0].provider_id;
+      applyProviderToNodeForm(targetId, false);
+    }
+  }
   if (payload.telemetry && typeof payload.telemetry === 'object') {
     state.data.telemetry = { ...state.data.telemetry, ...payload.telemetry };
   }
@@ -100,7 +600,12 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
     if (res?.structuredContent) {
       mergePayload(res.structuredContent);
     }
-    state.statusMsg = '';
+    if (res?.isError) {
+      const errTxt = res?.content?.[0]?.text || 'Tool returned an error';
+      state.statusMsg = `Error: ${errTxt}`;
+    } else {
+      state.statusMsg = '';
+    }
     return res;
   } catch (err: any) {
     state.statusMsg = `Error: ${err?.message || String(err)}`;
@@ -129,13 +634,14 @@ function renderKpis(): string {
   const primaryCur = curKeys[0] || 'CNY';
   const curSummary = totals[primaryCur] || { total_cost: 0, idle_cost: 0, current_burn_rate_per_hour: 0 };
   const sym = currencySymbol(primaryCur);
+  const activeProviders = new Set(nodes.map((n: any) => n.provider || 'custom')).size;
 
   return `
     <div class="kpi-grid">
       <div class="kpi">
         <div class="kpi-label">算力节点 (Nodes)</div>
         <div class="kpi-val">${nodes.length} <span style="font-size:12px;font-weight:400;color:var(--text-secondary)">(${reachable} online)</span></div>
-        <div class="kpi-sub">${totalGpus} GPUs · ${idleGpus} 空闲</div>
+        <div class="kpi-sub">${activeProviders} 个平台 · ${totalGpus} GPUs (${idleGpus} 空闲)</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">活跃后台作业 (Jobs)</div>
@@ -157,73 +663,408 @@ function renderKpis(): string {
 }
 
 function renderAlerts(): string {
+  const providerAlerts = state.data.cost?.provider_budget_alerts || [];
   const budgetAlerts = state.data.cost?.budget_alerts || [];
   const idleAlerts = (state.data.idle_alerts || []).filter((a: any) => a.alert);
   const msgs: string[] = [];
+  let hasCritical = false;
+
+  for (const p of providerAlerts) {
+    const pid = p.provider_id || p.provider || 'unknown';
+    const dispName = p.display_name || getProviderDisplayName(pid);
+    const label = dispName !== pid ? `${dispName} (${pid})` : pid;
+    const limit = Number(p.budget_limit || p.provider_budget_limit || 0);
+    const spent = Number(p.spent || 0);
+    const pct = Number(p.usage_pct ?? p.pct ?? (limit > 0 ? (spent / limit) * 100 : 0));
+    if (p.level === 'critical' || p.severity === 'critical' || pct >= 100) hasCritical = true;
+    const sym = currencySymbol(p.currency || 'CNY');
+    msgs.push(
+      `平台预算预警 [${esc(label)}]: 已消耗 ${sym}${spent.toFixed(2)} / 平台限额 ${sym}${limit.toFixed(2)} (${pct.toFixed(0)}%)`
+    );
+  }
+
   for (const b of budgetAlerts) {
-    msgs.push(`预算预警 [${esc(b.node_id)}]: 已消耗 ${currencySymbol(b.currency)}${Number(b.spent).toFixed(2)} / 限额 ${currencySymbol(b.currency)}${Number(b.budget_limit).toFixed(2)} (${Number(b.pct).toFixed(0)}%)`);
+    const limit = Number(b.budget_limit || 0);
+    const spent = Number(b.spent || 0);
+    const pct = Number(b.usage_pct ?? b.pct ?? (limit > 0 ? (spent / limit) * 100 : 0));
+    if (b.level === 'critical' || b.severity === 'critical' || pct >= 100) hasCritical = true;
+    const sym = currencySymbol(b.currency || 'CNY');
+    msgs.push(
+      `节点预算预警 [${esc(b.node_id)}]: 已消耗 ${sym}${spent.toFixed(2)} / 节点限额 ${sym}${limit.toFixed(2)} (${pct.toFixed(0)}%)`
+    );
   }
+
   for (const a of idleAlerts) {
-    msgs.push(`空转告警 [${esc(a.node_id)}]: GPU 已连续空闲 ${Number(a.idle_minutes).toFixed(1)} 分钟，请及时停止计费或关机！`);
+    msgs.push(
+      `空转告警 [${esc(a.node_id)}]: GPU 已连续空闲 ${Number(a.idle_minutes).toFixed(1)} 分钟，请及时停止计费或关机！`
+    );
   }
+
   if (!msgs.length) return '';
-  return `<div class="alert-banner">${msgs.join('<br/>')}</div>`;
+  return `<div class="alert-banner ${hasCritical ? 'critical' : ''}">${msgs.join('<br/>')}</div>`;
 }
 
-function renderNodesTab(): string {
-  const addForm = state.showAddNode
-    ? `
+function renderDynamicAddNodeForm(): string {
+  const providers = getEffectiveProviders();
+  const nf = state.nodeForm;
+  const selectedProv = getProviderById(nf.provider) || providers[0];
+  const formMode = selectedProv?.form_mode || 'direct_ssh';
+
+  const providerOptions = providers
+    .map(
+      (p: any) =>
+        `<option value="${esc(p.provider_id)}" ${p.provider_id === nf.provider ? 'selected' : ''}>${esc(p.display_name)} (${esc(p.provider_id)} · ${esc(formModeLabel(p.form_mode))})</option>`
+    )
+    .join('');
+
+  const costFieldsHtml = `
+    <div>
+      <label>单价 (每小时)</label>
+      <input id="inp-rate" data-node-field="hourly_rate" type="number" step="0.01" value="${esc(nf.hourly_rate)}" />
+    </div>
+    <div>
+      <label>币种</label>
+      <select id="inp-currency" data-node-field="currency">
+        <option value="CNY" ${nf.currency === 'CNY' ? 'selected' : ''}>CNY (¥)</option>
+        <option value="USD" ${nf.currency === 'USD' ? 'selected' : ''}>USD ($)</option>
+      </select>
+    </div>
+    <div>
+      <label>计费维度</label>
+      <select id="inp-billing-mode" data-node-field="billing_mode">
+        <option value="per_gpu" ${nf.billing_mode === 'per_gpu' ? 'selected' : ''}>每张 GPU·小时 (per_gpu)</option>
+        <option value="per_instance" ${nf.billing_mode === 'per_instance' ? 'selected' : ''}>整机·小时 (per_instance)</option>
+      </select>
+    </div>
+    <div>
+      <label>节点预算上限 (可选)</label>
+      <input id="inp-budget-limit" data-node-field="budget_limit" type="number" step="1" placeholder="如 100.00 (留空不限)" value="${esc(nf.budget_limit)}" />
+    </div>
+  `;
+
+  const autoShutdownCheckbox = `
+    <div class="checkbox-group">
+      <label class="checkbox-label">
+        <input id="inp-auto-shutdown" data-node-field="auto_shutdown_on_idle" type="checkbox" ${nf.auto_shutdown_on_idle ? 'checked' : ''} />
+        <span>空闲超时自动关机释放 (Auto-Shutdown on Idle)</span>
+      </label>
+    </div>
+  `;
+
+  let modeSpecificHtml = '';
+  let slurmHintHtml = '';
+
+  if (formMode === 'rental_password') {
+    modeSpecificHtml = `
+      <div style="grid-column: 1 / -1;">
+        <label>SSH 直连串 (粘贴平台复制的 SSH 命令)</label>
+        <input id="inp-ssh" data-node-field="ssh_command" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" value="${esc(nf.ssh_command)}" />
+      </div>
+      <div>
+        <label>节点 ID (可选，留空自动生成)</label>
+        <input id="inp-node-id" data-node-field="node_id" placeholder="${esc(nf.provider)}-4090-1" value="${esc(nf.node_id)}" />
+      </div>
+      <div>
+        <label>密码环境变量 (~/.env 中的变量名)</label>
+        <input id="inp-pass-env" data-node-field="password_env_var" placeholder="${esc(selectedProv?.default_password_env_var || 'OCTOPUS_SSH_PASS')}" value="${esc(nf.password_env_var)}" />
+      </div>
+      <div>
+        <label>高速工作目录 (Workdir)</label>
+        <input id="inp-workdir" data-node-field="workdir" placeholder="/root/autodl-tmp" value="${esc(nf.workdir)}" />
+      </div>
+      ${costFieldsHtml}
+    `;
+  } else if (formMode === 'rental_key') {
+    modeSpecificHtml = `
+      <div style="grid-column: 1 / -1;">
+        <label>SSH 连接串 (支持带 -p / -i 参数的直连命令或 user@host)</label>
+        <input id="inp-ssh" data-node-field="ssh_command" placeholder="ssh root@194.68.245.12 -p 22110 -i ~/.ssh/id_ed25519" value="${esc(nf.ssh_command)}" />
+      </div>
+      <div>
+        <label>节点 ID (可选)</label>
+        <input id="inp-node-id" data-node-field="node_id" placeholder="${esc(nf.provider)}-h100-1" value="${esc(nf.node_id)}" />
+      </div>
+      <div>
+        <label>SSH 私钥路径 (IdentityFile)</label>
+        <input id="inp-identity-file" data-node-field="identity_file" placeholder="~/.ssh/id_ed25519" value="${esc(nf.identity_file)}" />
+      </div>
+      <div>
+        <label>工作目录 (Workdir)</label>
+        <input id="inp-workdir" data-node-field="workdir" placeholder="/workspace" value="${esc(nf.workdir)}" />
+      </div>
+      ${costFieldsHtml}
+    `;
+  } else if (formMode === 'slurm_cluster') {
+    const part = selectedProv?.default_slurm_partition || '(未指定默认分区)';
+    const acct = selectedProv?.default_slurm_account || '(默认账户)';
+    const qos = selectedProv?.default_slurm_qos ? ` · QoS: ${selectedProv.default_slurm_qos}` : '';
+    slurmHintHtml = `
+      <div class="form-hint">
+        继承 <strong>${esc(selectedProv?.display_name || nf.provider)}</strong> Slurm 模板参数：默认分区 Partition = <code>${esc(part)}</code> · 账户 Account = <code>${esc(acct)}</code>${esc(qos)} · 节点角色 = <code>slurm_login</code>
+      </div>
+    `;
+    modeSpecificHtml = `
+      <div style="grid-column: 1 / -1;">
+        <label>登录节点 Host (或完整 SSH 连接串)</label>
+        <input id="inp-host" data-node-field="host" placeholder="login.hpc.pku.edu.cn 或 ssh stu01@login.hpc.pku.edu.cn -p 22" value="${esc(nf.host)}" />
+      </div>
+      <div>
+        <label>节点 ID (可选)</label>
+        <input id="inp-node-id" data-node-field="node_id" placeholder="${esc(nf.provider)}-login" value="${esc(nf.node_id)}" />
+      </div>
+      <div>
+        <label>学号 / 用户名 (User)</label>
+        <input id="inp-user" data-node-field="user" placeholder="student01" value="${esc(nf.user)}" />
+      </div>
+      <div>
+        <label>端口 (Port)</label>
+        <input id="inp-port" data-node-field="port" type="number" value="${esc(nf.port)}" />
+      </div>
+      <div>
+        <label>跳板机 (ProxyJump, 可选)</label>
+        <input id="inp-proxy-jump" data-node-field="proxy_jump" placeholder="stu01@bastion.edu.cn:22" value="${esc(nf.proxy_jump)}" />
+      </div>
+      <div>
+        <label>SSH 私钥路径 (IdentityFile, 可选)</label>
+        <input id="inp-identity-file" data-node-field="identity_file" placeholder="~/.ssh/id_ed25519" value="${esc(nf.identity_file)}" />
+      </div>
+      <div>
+        <label>或密码环境变量 (~/.env, 免密留空)</label>
+        <input id="inp-pass-env" data-node-field="password_env_var" placeholder="OCTOPUS_HPC_PASS" value="${esc(nf.password_env_var)}" />
+      </div>
+      <div>
+        <label>共享工作目录 (Workdir)</label>
+        <input id="inp-workdir" data-node-field="workdir" placeholder="~/workspace" value="${esc(nf.workdir)}" />
+      </div>
+    `;
+  } else {
+    // direct_ssh
+    modeSpecificHtml = `
+      <div style="grid-column: 1 / -1;">
+        <label>方式 A：SSH 连接串 (填写后自动解析，或留空并在下方填写 Host/Port/User)</label>
+        <input id="inp-ssh" data-node-field="ssh_command" placeholder="ssh -p 22 ubuntu@10.0.0.12 -J jump-host" value="${esc(nf.ssh_command)}" />
+      </div>
+      <div>
+        <label>方式 B：主机地址 (Host)</label>
+        <input id="inp-host" data-node-field="host" placeholder="10.0.0.12 或 gpu01.lab.local" value="${esc(nf.host)}" />
+      </div>
+      <div>
+        <label>端口 (Port)</label>
+        <input id="inp-port" data-node-field="port" type="number" value="${esc(nf.port)}" />
+      </div>
+      <div>
+        <label>用户名 (User)</label>
+        <input id="inp-user" data-node-field="user" placeholder="root" value="${esc(nf.user)}" />
+      </div>
+      <div>
+        <label>节点 ID (可选)</label>
+        <input id="inp-node-id" data-node-field="node_id" placeholder="lab-a100-01" value="${esc(nf.node_id)}" />
+      </div>
+      <div>
+        <label>跳板机 (ProxyJump, 可选)</label>
+        <input id="inp-proxy-jump" data-node-field="proxy_jump" placeholder="bastion-alias 或 user@jump:22" value="${esc(nf.proxy_jump)}" />
+      </div>
+      <div>
+        <label>SSH 私钥路径 (IdentityFile, 可选)</label>
+        <input id="inp-identity-file" data-node-field="identity_file" placeholder="~/.ssh/id_ed25519" value="${esc(nf.identity_file)}" />
+      </div>
+      <div>
+        <label>密码环境变量 (~/.env, 免密留空)</label>
+        <input id="inp-pass-env" data-node-field="password_env_var" placeholder="OCTOPUS_LAB_PASS" value="${esc(nf.password_env_var)}" />
+      </div>
+      <div>
+        <label>节点角色</label>
+        <select id="inp-role" data-node-field="role">
+          <option value="direct" ${nf.role === 'direct' ? 'selected' : ''}>直连算力机 (Direct GPU)</option>
+          <option value="slurm_login" ${nf.role === 'slurm_login' ? 'selected' : ''}>Slurm 集群登录节点</option>
+        </select>
+      </div>
+      <div>
+        <label>工作目录 (Workdir)</label>
+        <input id="inp-workdir" data-node-field="workdir" placeholder="~/workspace" value="${esc(nf.workdir)}" />
+      </div>
+      ${costFieldsHtml}
+    `;
+  }
+
+  const patterns = Array.isArray(selectedProv?.host_patterns) && selectedProv.host_patterns.length
+    ? `域名识别规则: ${selectedProv.host_patterns.join(', ')}`
+    : '自定义连接参数';
+
+  return `
     <div class="card">
       <div class="card-header">
-        <div class="card-title">快速注册 SSH / 租赁平台 / Slurm 节点</div>
-        <button data-action="toggle-add-node">收起</button>
+        <div class="card-title">
+          <span>按平台模板添加算力节点</span>
+          <span class="badge info">${esc(formModeLabel(formMode))}</span>
+        </div>
+        <div class="actions">
+          <button class="btn-sm" data-action="goto-providers">配置平台模板</button>
+          <button class="btn-sm" data-action="toggle-add-node">收起</button>
+        </div>
       </div>
       <div class="form-grid">
         <div style="grid-column: 1 / -1;">
-          <label>SSH 连接串 (支持 AutoDL / RunPod / Vast.ai 直连串或 user@host)</label>
-          <input id="inp-ssh" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" />
+          <label>算力平台 (Provider 模板 — 切换自动填充默认目录、单价与认证方式 · ${esc(patterns)})</label>
+          <select id="inp-provider">${providerOptions}</select>
         </div>
-        <div>
-          <label>节点 ID (可选)</label>
-          <input id="inp-node-id" placeholder="autodl-4090-1" />
+        ${modeSpecificHtml}
+      </div>
+      ${slurmHintHtml}
+      ${formMode !== 'slurm_cluster' ? autoShutdownCheckbox : ''}
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="primary" data-action="submit-add-node" ${state.loading ? 'disabled' : ''}>保存节点</button>
+        <button data-action="import-ssh-config" ${state.loading ? 'disabled' : ''}>从 ~/.ssh/config 自动导入</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderNodeCard(n: any, activeNodeIds: Set<string>): string {
+  const tel = state.data.telemetry[n.node_id];
+  const sym = currencySymbol(n.cost_policy?.currency || 'CNY');
+  const rate = Number(n.cost_policy?.hourly_rate || 0).toFixed(2);
+  const modeLbl = n.cost_policy?.billing_mode === 'per_gpu' ? '/GPU·h' : '/h';
+  const isBilling = activeNodeIds.has(n.node_id);
+  const reachBadge = !tel
+    ? `<span class="badge">未探测</span>`
+    : tel.reachable
+    ? `<span class="badge ok">Online · ${Number(tel.latency_ms || 0).toFixed(0)}ms</span>`
+    : `<span class="badge err">Offline</span>`;
+
+  const gpuHtml =
+    tel?.reachable && Array.isArray(tel.gpus) && tel.gpus.length
+      ? tel.gpus
+          .map((g: any) => {
+            const memPct = g.memory_total_mib > 0 ? Math.min(100, (g.memory_used_mib / g.memory_total_mib) * 100) : 0;
+            const utilPct = Math.min(100, Math.max(0, Number(g.utilization_gpu_pct || 0)));
+            const isIdle = utilPct <= 5 && g.memory_used_mib <= 512;
+            return `
+              <div class="gpu-row">
+                <div class="gpu-meta">
+                  <span><strong>GPU ${g.index}</strong> · ${esc(g.name)}</span>
+                  <span>${isIdle ? '<span class="badge ok">IDLE</span>' : '<span class="badge warn">BUSY</span>'} ${Number(g.temperature_c || 0).toFixed(0)}°C · ${Number(g.power_draw_w || 0).toFixed(0)}W</span>
+                </div>
+                <div class="bars">
+                  <div class="bar-wrap">
+                    VRAM ${Number(g.memory_used_mib).toFixed(0)} / ${Number(g.memory_total_mib).toFixed(0)} MiB (${memPct.toFixed(0)}%)
+                    <div class="bar-track"><div class="bar-fill ${memPct > 85 ? 'high' : ''}" style="width:${memPct}%"></div></div>
+                  </div>
+                  <div class="bar-wrap">
+                    GPU Util ${utilPct.toFixed(0)}%
+                    <div class="bar-track"><div class="bar-fill ${isIdle ? 'idle' : 'high'}" style="width:${utilPct}%"></div></div>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')
+      : tel && !tel.reachable
+      ? `<div style="color:var(--danger);font-size:11.5px;margin-top:4px;">连接失败: ${esc(tel.error || 'unreachable')}</div>`
+      : tel?.reachable
+      ? `<div style="color:var(--text-secondary);font-size:11.5px;margin-top:4px;">CPU ${tel.cpu_cores} cores · Load ${tel.load_avg_1m} · Free Disk ${Number(tel.disk_free_gib || 0).toFixed(1)} GiB (无 NVIDIA GPU 或登录节点)</div>`
+      : '';
+
+  const authDetail = n.password_env_var
+    ? ` (${n.password_env_var})`
+    : n.identity_file
+    ? ` (${n.identity_file})`
+    : '';
+  const jumpDetail = n.proxy_jump ? ` · ProxyJump: <code>${esc(n.proxy_jump)}</code>` : '';
+  const budgetDetail =
+    n.cost_policy?.budget_limit !== null && n.cost_policy?.budget_limit !== undefined && Number(n.cost_policy.budget_limit) > 0
+      ? ` · 预算上限: <code>${sym}${Number(n.cost_policy.budget_limit).toFixed(2)}</code>`
+      : '';
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">
+          <span>${esc(n.node_id)}</span>
+          <span class="badge info">${esc(n.provider || 'custom')}</span>
+          ${n.role === 'slurm_login' ? '<span class="badge">Slurm</span>' : ''}
+          ${n.lifecycle?.auto_shutdown_on_idle ? '<span class="badge">空闲自关机</span>' : ''}
+          ${reachBadge}
+          <span class="badge ${isBilling ? 'warn' : ''}">${sym}${rate}${modeLbl}${isBilling ? ' · 计费中' : ''}</span>
         </div>
-        <div>
-          <label>密码环境变量 (~/.env 中的变量名，免密留空)</label>
-          <input id="inp-pass-env" placeholder="OCTOPUS_SSH_PASS_1" />
-        </div>
-        <div>
-          <label>节点角色</label>
-          <select id="inp-role">
-            <option value="direct">直连算力机 (Direct GPU)</option>
-            <option value="slurm_login">Slurm 集群登录节点</option>
-          </select>
-        </div>
-        <div>
-          <label>单价 (每小时)</label>
-          <input id="inp-rate" type="number" step="0.01" value="2.40" />
-        </div>
-        <div>
-          <label>币种 & 计费维度</label>
-          <select id="inp-billing">
-            <option value="CNY:per_gpu">CNY ¥ / 每张 GPU·小时</option>
-            <option value="CNY:per_instance">CNY ¥ / 整机·小时</option>
-            <option value="USD:per_gpu">USD $ / 每张 GPU·小时</option>
-            <option value="USD:per_instance">USD $ / 整机·小时</option>
-          </select>
+        <div class="actions">
+          <button data-action="probe-node" data-node="${esc(n.node_id)}">探测 GPU</button>
+          <button data-action="toggle-billing" data-node="${esc(n.node_id)}" data-active="${isBilling ? '1' : '0'}">${isBilling ? '结束计费' : '开始计费'}</button>
+          ${canContext ? `<button data-action="attach-node" data-node="${esc(n.node_id)}">附加到对话</button>` : ''}
+          ${canMessage ? `<button data-action="ask-run" data-node="${esc(n.node_id)}">调度任务</button>` : ''}
+          <button class="danger" data-action="shutdown-node" data-node="${esc(n.node_id)}">关机释放</button>
         </div>
       </div>
-      <div style="margin-top:10px;display:flex;gap:8px;">
-        <button class="primary" data-action="submit-add-node">保存节点</button>
-        <button data-action="import-ssh-config">从 ~/.ssh/config 自动导入</button>
+      <div style="color:var(--text-secondary);font-size:11.5px;">
+        <code>${esc(n.user)}@${esc(n.host)}:${esc(n.port)}</code>${jumpDetail} · Auth: <code>${esc(n.auth_type)}${esc(authDetail)}</code> · Workdir: <code>${esc(n.workdir)}</code>${budgetDetail}
       </div>
-    </div>`
-    : `<div style="margin-bottom:10px;display:flex;gap:8px;">
+      ${gpuHtml}
+    </div>
+  `;
+}
+
+function renderNodesTab(): string {
+  const allNodes = state.data.nodes;
+
+  // Group all nodes by provider to build filter pills
+  const countsByProvider: Record<string, number> = {};
+  for (const n of allNodes) {
+    const pid = n.provider || 'custom';
+    countsByProvider[pid] = (countsByProvider[pid] || 0) + 1;
+  }
+
+  // Order provider keys by configured provider list first, then remaining
+  const configuredOrder = getEffectiveProviders().map((p: any) => p.provider_id);
+  const activeProviderIds = Object.keys(countsByProvider).sort((a, b) => {
+    const ia = configuredOrder.indexOf(a);
+    const ib = configuredOrder.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+
+  if (state.providerFilter !== 'all' && !countsByProvider[state.providerFilter]) {
+    state.providerFilter = 'all';
+  }
+
+  const topControls = state.showAddNode
+    ? renderDynamicAddNodeForm()
+    : `
+      <div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <button class="primary" data-action="toggle-add-node">+ 添加 SSH 算力节点</button>
         <button data-action="import-ssh-config">导入 ~/.ssh/config</button>
-      </div>`;
+        <button data-action="goto-providers">管理平台模板 (${getEffectiveProviders().length})</button>
+      </div>
+    `;
 
-  if (!state.data.nodes.length) {
-    return addForm + `<div class="empty">暂未注册云算力节点。点击上方「+ 添加 SSH 算力节点」粘贴 AutoDL/RunPod/集群 SSH 连接串，或在对话中直接让 Octopus 添加。</div>`;
+  const filterBarHtml = allNodes.length
+    ? `
+      <div class="filter-bar">
+        <div class="pill-list">
+          <button class="pill ${state.providerFilter === 'all' ? 'active' : ''}" data-action="filter-provider" data-provider="all">
+            全部 (${allNodes.length})
+          </button>
+          ${activeProviderIds
+            .map(
+              (pid) => `
+              <button class="pill ${state.providerFilter === pid ? 'active' : ''}" data-action="filter-provider" data-provider="${esc(pid)}">
+                ${esc(getProviderDisplayName(pid))} (${countsByProvider[pid]})
+              </button>
+            `
+            )
+            .join('')}
+        </div>
+        <button class="btn-sm" data-action="goto-providers">管理平台模板</button>
+      </div>
+    `
+    : '';
+
+  if (!allNodes.length) {
+    return (
+      topControls +
+      `<div class="empty">暂未注册云算力节点。点击上方「+ 添加 SSH 算力节点」按平台模板快速接入 AutoDL / RunPod / 高校 Slurm 集群，或前往「平台模板」定制专属集群参数。</div>`
+    );
   }
 
   const activeNodeIds = new Set(
@@ -232,80 +1073,333 @@ function renderNodesTab(): string {
       .map((s: any) => s.node_id)
   );
 
-  const cards = state.data.nodes
-    .map((n: any) => {
-      const tel = state.data.telemetry[n.node_id];
-      const sym = currencySymbol(n.cost_policy?.currency || 'CNY');
-      const rate = Number(n.cost_policy?.hourly_rate || 0).toFixed(2);
-      const modeLbl = n.cost_policy?.billing_mode === 'per_gpu' ? '/GPU·h' : '/h';
-      const isBilling = activeNodeIds.has(n.node_id);
-      const reachBadge = !tel
-        ? `<span class="badge">未探测</span>`
-        : tel.reachable
-        ? `<span class="badge ok">Online · ${Number(tel.latency_ms || 0).toFixed(0)}ms</span>`
-        : `<span class="badge err">Offline</span>`;
+  const visibleProviderIds =
+    state.providerFilter === 'all'
+      ? activeProviderIds
+      : activeProviderIds.filter((pid) => pid === state.providerFilter);
 
-      const gpuHtml =
-        tel?.reachable && Array.isArray(tel.gpus) && tel.gpus.length
-          ? tel.gpus
-              .map((g: any) => {
-                const memPct = g.memory_total_mib > 0 ? Math.min(100, (g.memory_used_mib / g.memory_total_mib) * 100) : 0;
-                const utilPct = Math.min(100, Math.max(0, Number(g.utilization_gpu_pct || 0)));
-                const isIdle = utilPct <= 5 && g.memory_used_mib <= 512;
-                return `
-                  <div class="gpu-row">
-                    <div class="gpu-meta">
-                      <span><strong>GPU ${g.index}</strong> · ${esc(g.name)}</span>
-                      <span>${isIdle ? '<span class="badge ok">IDLE</span>' : '<span class="badge warn">BUSY</span>'} ${Number(g.temperature_c || 0).toFixed(0)}°C · ${Number(g.power_draw_w || 0).toFixed(0)}W</span>
-                    </div>
-                    <div class="bars">
-                      <div class="bar-wrap">
-                        VRAM ${Number(g.memory_used_mib).toFixed(0)} / ${Number(g.memory_total_mib).toFixed(0)} MiB (${memPct.toFixed(0)}%)
-                        <div class="bar-track"><div class="bar-fill ${memPct > 85 ? 'high' : ''}" style="width:${memPct}%"></div></div>
-                      </div>
-                      <div class="bar-wrap">
-                        GPU Util ${utilPct.toFixed(0)}%
-                        <div class="bar-track"><div class="bar-fill ${isIdle ? 'idle' : 'high'}" style="width:${utilPct}%"></div></div>
-                      </div>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')
-          : tel && !tel.reachable
-          ? `<div style="color:var(--danger);font-size:11.5px;margin-top:4px;">连接失败: ${esc(tel.error || 'unreachable')}</div>`
-          : tel?.reachable
-          ? `<div style="color:var(--text-secondary);font-size:11.5px;margin-top:4px;">CPU ${tel.cpu_cores} cores · Load ${tel.load_avg_1m} · Free Disk ${Number(tel.disk_free_gib || 0).toFixed(1)} GiB (无 NVIDIA GPU 或登录节点)</div>`
-          : '';
+  const groupedSectionsHtml = visibleProviderIds
+    .map((pid) => {
+      const groupNodes = allNodes.filter((n: any) => (n.provider || 'custom') === pid);
+      const provProfile = getProviderById(pid);
+      const displayName = getProviderDisplayName(pid);
+      const isCollapsed = Boolean(state.collapsedProviders[pid]);
+
+      let onlineCount = 0;
+      let groupTotalGpus = 0;
+      let groupIdleGpus = 0;
+      for (const n of groupNodes) {
+        const tel = state.data.telemetry[n.node_id];
+        if (tel?.reachable) {
+          onlineCount++;
+          for (const g of tel.gpus || []) {
+            groupTotalGpus++;
+            if ((g.utilization_gpu_pct ?? 0) <= 5 && (g.memory_used_mib ?? 0) <= 512) {
+              groupIdleGpus++;
+            }
+          }
+        }
+      }
+
+      const defaultCur = provProfile?.default_currency || groupNodes[0]?.cost_policy?.currency || 'CNY';
+      const curMap = getProviderCurrencyMap(pid);
+      const spendStr = formatCurrencyMapShort(curMap, defaultCur);
+      const burnStr = formatBurnRateShort(curMap, defaultCur);
+
+      let budgetBadge = '';
+      const limit = Number(provProfile?.provider_budget_limit ?? 0);
+      if (limit > 0) {
+        const { currency: bCur, bucket } = getPrimaryBucketForCurrency(curMap, defaultCur);
+        const pct = Math.min(999, (bucket.total_cost / limit) * 100);
+        const bCls = pct >= 100 ? 'err' : pct >= 80 ? 'warn' : 'info';
+        budgetBadge = `<span class="badge ${bCls}">预算 ${currencySymbol(bCur)}${bucket.total_cost.toFixed(2)}/${currencySymbol(bCur)}${limit.toFixed(2)} (${pct.toFixed(0)}%)</span>`;
+      }
+
+      const cardsHtml = isCollapsed
+        ? ''
+        : `<div class="provider-group-body">${groupNodes.map((n: any) => renderNodeCard(n, activeNodeIds)).join('')}</div>`;
 
       return `
-        <div class="card">
-          <div class="card-header">
-            <div class="card-title">
-              <span>${esc(n.node_id)}</span>
-              <span class="badge info">${esc(n.provider)}</span>
-              ${n.role === 'slurm_login' ? '<span class="badge">Slurm</span>' : ''}
-              ${reachBadge}
-              <span class="badge ${isBilling ? 'warn' : ''}">${sym}${rate}${modeLbl}${isBilling ? ' · 计费中' : ''}</span>
-            </div>
-            <div class="actions">
-              <button data-action="probe-node" data-node="${esc(n.node_id)}">探测 GPU</button>
-              <button data-action="toggle-billing" data-node="${esc(n.node_id)}" data-active="${isBilling ? '1' : '0'}">${isBilling ? '结束计费' : '开始计费'}</button>
-              ${canContext ? `<button data-action="attach-node" data-node="${esc(n.node_id)}">附加到对话</button>` : ''}
-              ${canMessage ? `<button data-action="ask-run" data-node="${esc(n.node_id)}">调度任务</button>` : ''}
-              <button class="danger" data-action="shutdown-node" data-node="${esc(n.node_id)}">关机释放</button>
+        <div class="provider-group ${isCollapsed ? 'collapsed' : 'expanded'}">
+          <div class="provider-group-header">
+            <button class="provider-group-toggle" data-action="toggle-provider-group" data-provider="${esc(pid)}">
+              <span class="fold-arrow">${isCollapsed ? '▸' : '▾'}</span>
+              <span>${esc(displayName)}</span>
+              <code>(${esc(pid)})</code>
+            </button>
+            <div class="provider-group-meta">
+              <span class="badge ${onlineCount > 0 ? 'ok' : ''}">${groupNodes.length} 节点 · ${onlineCount} 在线</span>
+              <span class="badge">${groupTotalGpus} GPUs · ${groupIdleGpus} 空闲</span>
+              <span class="badge info">支出 ${esc(spendStr)} · 燃烧率 ${esc(burnStr)}</span>
+              ${budgetBadge}
+              <button class="primary btn-sm" data-action="add-node-for-provider" data-provider="${esc(pid)}">+ 添加节点</button>
             </div>
           </div>
-          <div style="color:var(--text-secondary);font-size:11.5px;">
-            <code>${esc(n.user)}@${esc(n.host)}:${esc(n.port)}</code> · Auth: <code>${esc(n.auth_type)}${n.password_env_var ? ` (${esc(n.password_env_var)})` : ''}</code> · Workdir: <code>${esc(n.workdir)}</code>
-          </div>
-          ${gpuHtml}
+          ${cardsHtml}
         </div>
       `;
     })
     .join('');
 
-  return addForm + cards;
+  return topControls + filterBarHtml + groupedSectionsHtml;
+}
+
+function renderProviderEditorForm(): string {
+  const pf = state.providerForm;
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">
+          <span>${pf.editingExisting ? `编辑平台模板: ${esc(pf.display_name || pf.provider_id)}` : '+ 新建自定义算力平台模板 (Provider Profile)'}</span>
+        </div>
+        <button class="btn-sm" data-action="close-provider-form">取消 / 收起</button>
+      </div>
+      <div class="form-grid">
+        <div class="form-divider">1. 平台标识与表单模式</div>
+        <div>
+          <label>平台 ID (provider_id 英文标识)</label>
+          <input id="prov-id" data-prov-field="provider_id" placeholder="pku-hpc / aliyun-pai" value="${esc(pf.provider_id)}" />
+        </div>
+        <div>
+          <label>平台显示名称 (display_name)</label>
+          <input id="prov-display-name" data-prov-field="display_name" placeholder="北大未名 Slurm 集群" value="${esc(pf.display_name)}" />
+        </div>
+        <div>
+          <label>平台类别 (category)</label>
+          <select id="prov-category" data-prov-field="category">
+            <option value="rental" ${pf.category === 'rental' ? 'selected' : ''}>rental (GPU 租赁平台)</option>
+            <option value="slurm" ${pf.category === 'slurm' ? 'selected' : ''}>slurm (高校 / 超算 Slurm)</option>
+            <option value="self_hosted" ${pf.category === 'self_hosted' ? 'selected' : ''}>self_hosted (实验室 / 自建服务器)</option>
+            <option value="cloud" ${pf.category === 'cloud' ? 'selected' : ''}>cloud (公有云厂商)</option>
+          </select>
+        </div>
+        <div>
+          <label>加节点表单模式 (form_mode)</label>
+          <select id="prov-form-mode" data-prov-field="form_mode">
+            <option value="rental_password" ${pf.form_mode === 'rental_password' ? 'selected' : ''}>租赁密码直连 (rental_password)</option>
+            <option value="rental_key" ${pf.form_mode === 'rental_key' ? 'selected' : ''}>租赁密钥直连 (rental_key)</option>
+            <option value="slurm_cluster" ${pf.form_mode === 'slurm_cluster' ? 'selected' : ''}>高校Slurm跳板集群 (slurm_cluster)</option>
+            <option value="direct_ssh" ${pf.form_mode === 'direct_ssh' ? 'selected' : ''}>通用OpenSSH主机 (direct_ssh)</option>
+          </select>
+        </div>
+        <div style="grid-column: 1 / -1;">
+          <label>主机域名/IP 自动识别通配规则 (host_patterns，逗号分隔)</label>
+          <input id="prov-host-patterns" data-prov-field="host_patterns" placeholder="*.hpc.pku.edu.cn, 162.105.*" value="${esc(pf.host_patterns)}" />
+        </div>
+
+        <div class="form-divider">2. 默认 SSH 连接、跳板机与工作目录 / Slurm 参数</div>
+        <div>
+          <label>默认用户名 (default_user)</label>
+          <input id="prov-user" data-prov-field="default_user" placeholder="root / student" value="${esc(pf.default_user)}" />
+        </div>
+        <div>
+          <label>默认端口 (default_port)</label>
+          <input id="prov-port" data-prov-field="default_port" type="number" value="${esc(pf.default_port)}" />
+        </div>
+        <div>
+          <label>默认认证类型 (default_auth_type)</label>
+          <select id="prov-auth-type" data-prov-field="default_auth_type">
+            <option value="key" ${pf.default_auth_type === 'key' ? 'selected' : ''}>SSH 私钥免密 (key)</option>
+            <option value="password_env" ${pf.default_auth_type === 'password_env' ? 'selected' : ''}>环境变量密码 (password_env)</option>
+            <option value="ssh_config" ${pf.default_auth_type === 'ssh_config' ? 'selected' : ''}>~/.ssh/config 别名 (ssh_config)</option>
+          </select>
+        </div>
+        <div>
+          <label>默认私钥路径 (default_identity_file)</label>
+          <input id="prov-identity-file" data-prov-field="default_identity_file" placeholder="~/.ssh/id_ed25519" value="${esc(pf.default_identity_file)}" />
+        </div>
+        <div>
+          <label>默认密码变量名 (default_password_env_var)</label>
+          <input id="prov-pass-env" data-prov-field="default_password_env_var" placeholder="OCTOPUS_HPC_PASS" value="${esc(pf.default_password_env_var)}" />
+        </div>
+        <div>
+          <label>默认跳板机 (default_proxy_jump)</label>
+          <input id="prov-proxy-jump" data-prov-field="default_proxy_jump" placeholder="user@bastion.edu.cn:22" value="${esc(pf.default_proxy_jump)}" />
+        </div>
+        <div>
+          <label>默认工作目录 (default_workdir)</label>
+          <input id="prov-workdir" data-prov-field="default_workdir" placeholder="/root/autodl-tmp 或 ~/workspace" value="${esc(pf.default_workdir)}" />
+        </div>
+        <div>
+          <label>Slurm 默认分区 (default_slurm_partition)</label>
+          <input id="prov-slurm-partition" data-prov-field="default_slurm_partition" placeholder="gpu-a100 (非 Slurm 留空)" value="${esc(pf.default_slurm_partition)}" />
+        </div>
+        <div>
+          <label>Slurm 默认账户 (default_slurm_account)</label>
+          <input id="prov-slurm-account" data-prov-field="default_slurm_account" placeholder="lab_acct (非 Slurm 留空)" value="${esc(pf.default_slurm_account)}" />
+        </div>
+
+        <div class="form-divider">3. 默认计费费率、平台总预算与生命周期策略</div>
+        <div>
+          <label>默认币种 (default_currency)</label>
+          <select id="prov-currency" data-prov-field="default_currency">
+            <option value="CNY" ${pf.default_currency === 'CNY' ? 'selected' : ''}>CNY (¥)</option>
+            <option value="USD" ${pf.default_currency === 'USD' ? 'selected' : ''}>USD ($)</option>
+          </select>
+        </div>
+        <div>
+          <label>计费维度 (default_billing_mode)</label>
+          <select id="prov-billing-mode" data-prov-field="default_billing_mode">
+            <option value="per_gpu" ${pf.default_billing_mode === 'per_gpu' ? 'selected' : ''}>每张 GPU·小时 (per_gpu)</option>
+            <option value="per_instance" ${pf.default_billing_mode === 'per_instance' ? 'selected' : ''}>整机·小时 (per_instance)</option>
+          </select>
+        </div>
+        <div>
+          <label>默认每小时单价 (default_hourly_rate)</label>
+          <input id="prov-hourly-rate" data-prov-field="default_hourly_rate" type="number" step="0.01" value="${esc(pf.default_hourly_rate)}" />
+        </div>
+        <div>
+          <label>关机占盘存储费/h (stopped_storage_rate)</label>
+          <input id="prov-storage-rate" data-prov-field="default_stopped_storage_hourly_rate" type="number" step="0.01" value="${esc(pf.default_stopped_storage_hourly_rate)}" />
+        </div>
+        <div>
+          <label>平台总预算上限 (provider_budget_limit)</label>
+          <input id="prov-budget-limit" data-prov-field="provider_budget_limit" type="number" step="1" placeholder="如 500.00 (留空不限)" value="${esc(pf.provider_budget_limit)}" />
+        </div>
+      </div>
+
+      <div class="checkbox-group">
+        <label class="checkbox-label">
+          <input id="prov-auto-shutdown" data-prov-field="default_auto_shutdown_on_idle" type="checkbox" ${pf.default_auto_shutdown_on_idle ? 'checked' : ''} />
+          <span>默认开启空闲超时自动关机 (default_auto_shutdown_on_idle)</span>
+        </label>
+        <label class="checkbox-label">
+          <input id="prov-apply-existing" data-prov-field="apply_to_existing_nodes" type="checkbox" ${pf.apply_to_existing_nodes ? 'checked' : ''} />
+          <span>保存后立即同步费率与生命周期策略至该平台已有节点 (apply_to_existing_nodes)</span>
+        </label>
+      </div>
+
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="primary" data-action="submit-provider-form" ${state.loading ? 'disabled' : ''}>保存平台模板</button>
+        <button data-action="close-provider-form">取消</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderProvidersTab(): string {
+  const providers = getEffectiveProviders();
+  const nodeCountMap: Record<string, number> = {};
+  for (const n of state.data.nodes) {
+    const pid = n.provider || 'custom';
+    nodeCountMap[pid] = (nodeCountMap[pid] || 0) + 1;
+  }
+
+  const headerActions = `
+    <div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="primary" data-action="open-new-provider">+ 新建自定义 Provider / 编辑模板</button>
+        <button data-action="refresh-all" ${state.loading ? 'disabled' : ''}>刷新平台列表</button>
+      </div>
+      <span style="font-size:11.5px;color:var(--text-secondary);">共 ${providers.length} 个算力平台模板（支持域名自动归类、认证预设与平台级预算控制）</span>
+    </div>
+  `;
+
+  const formHtml = state.showProviderForm ? renderProviderEditorForm() : '';
+
+  const cardsHtml = providers
+    .map((p: any) => {
+      const pid = p.provider_id;
+      const nodeCount = nodeCountMap[pid] || 0;
+      const defCur = (p.default_currency || 'CNY').toUpperCase();
+      const sym = currencySymbol(defCur);
+      const rate = Number(p.default_hourly_rate ?? 0).toFixed(2);
+      const modeLbl = p.default_billing_mode === 'per_gpu' ? '/GPU·h' : '/h';
+      const patterns = Array.isArray(p.host_patterns) && p.host_patterns.length ? p.host_patterns.join(', ') : '(无域名自动匹配)';
+
+      const authParts = [`${p.default_user || 'root'}:${p.default_port ?? 22}`, `${p.default_auth_type || 'key'}`];
+      if (p.default_password_env_var) authParts.push(`env:${p.default_password_env_var}`);
+      if (p.default_identity_file) authParts.push(`key:${p.default_identity_file}`);
+      if (p.default_proxy_jump) authParts.push(`jump:${p.default_proxy_jump}`);
+
+      const slurmInfo =
+        p.default_slurm_partition || p.default_slurm_account || p.form_mode === 'slurm_cluster' || p.category === 'slurm'
+          ? `<div class="meta-item"><span class="meta-label">Slurm 默认分区 / 账户</span><code>${esc(p.default_slurm_partition || '(默认)')}</code>${p.default_slurm_account ? ` · <code>${esc(p.default_slurm_account)}</code>` : ''}</div>`
+          : '';
+
+      const curMap = getProviderCurrencyMap(pid);
+      const { currency: spendCur, bucket } = getPrimaryBucketForCurrency(curMap, defCur);
+      const spendSym = currencySymbol(spendCur);
+      const limit =
+        p.provider_budget_limit !== null && p.provider_budget_limit !== undefined && Number(p.provider_budget_limit) > 0
+          ? Number(p.provider_budget_limit)
+          : null;
+
+      let budgetHtml = '';
+      if (limit !== null) {
+        const pct = Math.max(0, (bucket.total_cost / limit) * 100);
+        const clampedWidth = Math.min(100, pct);
+        const fillCls = pct >= 100 ? 'danger' : pct >= 80 ? 'high' : '';
+        const statusCls = pct >= 100 ? 'err' : pct >= 80 ? 'warn' : 'ok';
+        budgetHtml = `
+          <div class="budget-box">
+            <div class="budget-row">
+              <span>平台支出 <strong>${spendSym}${bucket.total_cost.toFixed(2)}</strong> / 预算 <strong>${sym}${limit.toFixed(2)}</strong></span>
+              <span class="badge ${statusCls}">${pct.toFixed(1)}% · 燃烧率 ${spendSym}${bucket.current_burn_rate_per_hour.toFixed(2)}/h</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${clampedWidth}%"></div></div>
+          </div>
+        `;
+      } else {
+        budgetHtml = `
+          <div class="budget-box">
+            <div class="budget-row">
+              <span>累计支出: <strong>${esc(formatCurrencyMapShort(curMap, defCur))}</strong></span>
+              <span style="color:var(--text-secondary);">燃烧率 ${esc(formatBurnRateShort(curMap, defCur))} · 未设预算上限</span>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="card provider-card">
+          <div>
+            <div class="card-header">
+              <div class="card-title">
+                <span>${esc(p.display_name)}</span>
+                <code>${esc(pid)}</code>
+                <span class="badge ${p.builtin ? 'info' : 'ok'}">${p.builtin ? '内置预设' : '自定义平台'}</span>
+                <span class="badge">${esc(categoryLabel(p.category))}</span>
+                <span class="badge">${esc(formModeLabel(p.form_mode))}</span>
+                ${nodeCount > 0 ? `<span class="badge ok">${nodeCount} 节点</span>` : ''}
+              </div>
+            </div>
+
+            <div class="meta-grid">
+              <div class="meta-item">
+                <span class="meta-label">域名识别 (host_patterns)</span>
+                <code>${esc(patterns)}</code>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">默认工作目录 (workdir)</span>
+                <code>${esc(p.default_workdir || '~/workspace')}</code>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">默认认证 / 用户 / ProxyJump</span>
+                <code>${esc(authParts.join(' · '))}</code>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">默认费率与关机策略</span>
+                <code>${sym}${rate}${modeLbl} (${esc(defCur)})</code>${Number(p.default_stopped_storage_hourly_rate || 0) > 0 ? ` · 存盘 ${sym}${Number(p.default_stopped_storage_hourly_rate).toFixed(2)}/h` : ''}${p.default_auto_shutdown_on_idle ? ' · <span class="badge ok">空闲自关机</span>' : ''}
+              </div>
+              ${slurmInfo}
+            </div>
+
+            ${budgetHtml}
+          </div>
+
+          <div class="actions">
+            <button class="primary" data-action="add-node-for-provider" data-provider="${esc(pid)}">在此平台添加节点</button>
+            <button data-action="edit-provider" data-provider="${esc(pid)}">编辑平台模板</button>
+            <button data-action="apply-provider" data-provider="${esc(pid)}" ${state.loading ? 'disabled' : ''}>同步至已有节点</button>
+            <button class="danger" data-action="remove-provider" data-provider="${esc(pid)}" ${state.loading ? 'disabled' : ''}>删除 / 重置默认</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `${headerActions}${formHtml}<div class="provider-grid">${cardsHtml}</div>`;
 }
 
 function renderJobsTab(): string {
@@ -355,12 +1449,27 @@ function renderJobsTab(): string {
         <div class="card-title">防断线后台作业池 (tmux / nohup)</div>
         <button data-action="refresh-all">刷新全部状态</button>
       </div>
-      <table>
-        <thead><tr><th>Job</th><th>节点 & 卡号</th><th>项目 / 实验</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Job</th><th>节点 & 卡号</th><th>项目 / 实验</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
     </div>
   `;
+}
+
+function formatBreakdownCell(entry: any, fallbackCur = 'CNY'): string {
+  const curMap = extractCurrencyMap(entry, fallbackCur);
+  const keys = Object.keys(curMap);
+  if (!keys.length) return esc(JSON.stringify(entry));
+  return keys
+    .map((cur) => {
+      const b = curMap[cur];
+      const sym = currencySymbol(cur);
+      return `<strong>${sym}${b.total_cost.toFixed(2)}</strong> <span style="color:var(--text-secondary);font-size:11px;">(有效 ${sym}${b.active_cost.toFixed(2)} · 空转 ${sym}${b.idle_cost.toFixed(2)} · 燃烧率 ${sym}${b.current_burn_rate_per_hour.toFixed(2)}/h · ${b.total_hours.toFixed(2)}h)</span>`;
+    })
+    .join('<br/>');
 }
 
 function renderCostTab(): string {
@@ -368,6 +1477,7 @@ function renderCostTab(): string {
   const totals = cost.totals_by_currency || {};
   const byProject = cost.by_project || {};
   const byNode = cost.by_node || {};
+  const byProvider = cost.by_provider || {};
   const catalog = state.data.catalog || {};
   const presetOptions = Object.keys(catalog)
     .map(
@@ -405,16 +1515,102 @@ function renderCostTab(): string {
         .join('')
     : `<div class="empty" style="margin-bottom:10px;">暂无历史计费流水。在节点卡片点击「开始计费」或启动训练任务时自动记账。</div>`;
 
+  // Collect all providers that have spend, registered nodes, or configured budget limits
+  const nodeCountsByProv: Record<string, number> = {};
+  for (const n of state.data.nodes) {
+    const pid = n.provider || 'custom';
+    nodeCountsByProv[pid] = (nodeCountsByProv[pid] || 0) + 1;
+  }
+  const providerIdsSet = new Set<string>();
+  for (const p of getEffectiveProviders()) {
+    if (
+      byProvider[p.provider_id] ||
+      nodeCountsByProv[p.provider_id] ||
+      (p.provider_budget_limit !== null && p.provider_budget_limit !== undefined && Number(p.provider_budget_limit) > 0)
+    ) {
+      providerIdsSet.add(p.provider_id);
+    }
+  }
+  for (const pid of Object.keys(byProvider)) providerIdsSet.add(pid);
+  for (const pid of Object.keys(nodeCountsByProv)) providerIdsSet.add(pid);
+
+  const providerRows = Array.from(providerIdsSet)
+    .map((pid) => {
+      const prov = getProviderById(pid);
+      const dispName = getProviderDisplayName(pid);
+      const defCur = (prov?.default_currency || 'CNY').toUpperCase();
+      const curMap = getProviderCurrencyMap(pid);
+      const { currency: primaryCur, bucket } = getPrimaryBucketForCurrency(curMap, defCur);
+      const sym = currencySymbol(primaryCur);
+      const limit =
+        prov?.provider_budget_limit !== null &&
+        prov?.provider_budget_limit !== undefined &&
+        Number(prov.provider_budget_limit) > 0
+          ? Number(prov.provider_budget_limit)
+          : null;
+
+      let budgetCell = `<span style="color:var(--text-tertiary);">未设限额</span>`;
+      if (limit !== null) {
+        const pct = Math.max(0, (bucket.total_cost / limit) * 100);
+        const fillCls = pct >= 100 ? 'danger' : pct >= 80 ? 'high' : '';
+        const badgeCls = pct >= 100 ? 'err' : pct >= 80 ? 'warn' : 'ok';
+        budgetCell = `
+          <div style="min-width:140px;">
+            <div style="display:flex;justify-content:space-between;font-size:11px;">
+              <span>${sym}${bucket.total_cost.toFixed(2)} / ${currencySymbol(defCur)}${limit.toFixed(2)}</span>
+              <span class="badge ${badgeCls}">${pct.toFixed(1)}%</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${Math.min(100, pct)}%"></div></div>
+          </div>
+        `;
+      }
+
+      return `
+        <tr>
+          <td>
+            <strong>${esc(dispName)}</strong> <code>(${esc(pid)})</code>
+            ${nodeCountsByProv[pid] ? `<span class="badge">${nodeCountsByProv[pid]} 节点</span>` : ''}
+          </td>
+          <td><strong>${esc(formatCurrencyMapShort(curMap, defCur))}</strong></td>
+          <td>${sym}${bucket.active_cost.toFixed(2)} / <span style="color:var(--warn)">${sym}${bucket.idle_cost.toFixed(2)}</span></td>
+          <td>${esc(formatBurnRateShort(curMap, defCur))}</td>
+          <td>${budgetCell}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
   const projRows = Object.entries(byProject)
-    .map(([proj, d]: [string, any]) => `<tr><td><strong>${esc(proj)}</strong></td><td>${esc(JSON.stringify(d))}</td></tr>`)
+    .map(([proj, d]: [string, any]) => `<tr><td><strong>${esc(proj)}</strong></td><td>${formatBreakdownCell(d)}</td></tr>`)
     .join('');
 
   const nodeRows = Object.entries(byNode)
-    .map(([nid, d]: [string, any]) => `<tr><td><code>${esc(nid)}</code></td><td>${esc(JSON.stringify(d))}</td></tr>`)
+    .map(([nid, d]: [string, any]) => {
+      const nodeObj = state.data.nodes.find((n: any) => n.node_id === nid);
+      const provBadge = nodeObj?.provider ? ` <span class="badge info">${esc(nodeObj.provider)}</span>` : '';
+      return `<tr><td><code>${esc(nid)}</code>${provBadge}</td><td>${formatBreakdownCell(d, nodeObj?.cost_policy?.currency || 'CNY')}</td></tr>`;
+    })
     .join('');
 
   return `
     ${curCards}
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">按算力平台 (By Provider) 支出与预算汇总</div>
+        <button class="btn-sm" data-action="goto-providers">配置平台预算</button>
+      </div>
+      ${
+        providerRows
+          ? `<div class="table-wrap">
+              <table>
+                <thead><tr><th>算力平台 (Provider)</th><th>累计总支出</th><th>有效训练 / 空转损耗</th><th>实时燃烧率</th><th>平台预算进度</th></tr></thead>
+                <tbody>${providerRows}</tbody>
+              </table>
+            </div>`
+          : `<div style="color:var(--text-secondary);font-size:12px;">暂无按算力平台归集的支出数据。</div>`
+      }
+    </div>
+
     <div class="card">
       <div class="card-header">
         <div class="card-title">训练前成本预估计算器 (Cost Estimator)</div>
@@ -454,8 +1650,9 @@ function renderCostTab(): string {
         <div class="card-title">按项目与节点归集明细</div>
         <button class="primary" data-action="export-csv">导出 CSV 账单</button>
       </div>
-      ${projRows ? `<table><thead><tr><th>Project</th><th>币种支出明细</th></tr></thead><tbody>${projRows}</tbody></table>` : ''}
-      ${nodeRows ? `<table style="margin-top:8px;"><thead><tr><th>Node ID</th><th>币种支出明细</th></tr></thead><tbody>${nodeRows}</tbody></table>` : ''}
+      ${projRows ? `<div class="table-wrap"><table><thead><tr><th>Project</th><th>币种支出明细</th></tr></thead><tbody>${projRows}</tbody></table></div>` : ''}
+      ${nodeRows ? `<div class="table-wrap"><table style="margin-top:8px;"><thead><tr><th>Node ID</th><th>币种支出明细</th></tr></thead><tbody>${nodeRows}</tbody></table></div>` : ''}
+      ${!projRows && !nodeRows ? `<div style="color:var(--text-secondary);font-size:12px;">暂无项目或节点级计费记录。</div>` : ''}
       ${state.csvReport ? `<pre class="log-box" style="margin-top:8px;">${esc(state.csvReport)}</pre>` : ''}
     </div>
   `;
@@ -533,10 +1730,12 @@ function renderStorageTab(): string {
 
     <div class="card">
       <div class="card-header"><div class="card-title">WebDAV & 网盘联动配置 (远端算力机直连拉取数据集 / 回传权重)</div></div>
-      <table>
-        <thead><tr><th>Profile ID</th><th>类型</th><th>Endpoint / Remote</th><th>默认路径</th></tr></thead>
-        <tbody>${profRows}</tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Profile ID</th><th>类型</th><th>Endpoint / Remote</th><th>默认路径</th></tr></thead>
+          <tbody>${profRows}</tbody>
+        </table>
+      </div>
       <div class="form-grid" style="margin-top:10px;">
         <div><label>Profile ID</label><input id="st-id" placeholder="jianguoyun / alist" /></div>
         <div>
@@ -555,18 +1754,22 @@ function renderStorageTab(): string {
 
     <div class="card">
       <div class="card-header"><div class="card-title">SSH 本地端口转发隧道 (TensorBoard / Jupyter / API)</div></div>
-      <table>
-        <thead><tr><th>Tunnel ID</th><th>节点</th><th>映射端口</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>${tunRows}</tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tunnel ID</th><th>节点</th><th>映射端口</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>${tunRows}</tbody>
+        </table>
+      </div>
     </div>
 
     <div class="card">
       <div class="card-header"><div class="card-title">高校 / 实验室 Slurm 作业队列</div></div>
-      <table>
-        <thead><tr><th>Job ID</th><th>名称</th><th>分区</th><th>状态</th><th>耗时 / 节点</th></tr></thead>
-        <tbody>${slurmRows}</tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Job ID</th><th>名称</th><th>分区</th><th>状态</th><th>耗时 / 节点</th></tr></thead>
+          <tbody>${slurmRows}</tbody>
+        </table>
+      </div>
     </div>
   `;
 }
@@ -578,6 +1781,8 @@ function render() {
   const tabBody =
     state.tab === 'nodes'
       ? renderNodesTab()
+      : state.tab === 'providers'
+      ? renderProvidersTab()
       : state.tab === 'jobs'
       ? renderJobsTab()
       : state.tab === 'cost'
@@ -589,7 +1794,7 @@ function render() {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Octopus Cloud Compute</span>
-        ${state.statusMsg ? `<span class="badge info">${esc(state.statusMsg)}</span>` : ''}
+        ${state.statusMsg ? `<span class="badge ${state.statusMsg.startsWith('Error:') ? 'err' : 'info'}">${esc(state.statusMsg)}</span>` : ''}
       </div>
       <div class="actions">
         <button class="primary" data-action="probe-fleet" ${state.loading ? 'disabled' : ''}>探测全集群 GPU</button>
@@ -601,6 +1806,7 @@ function render() {
     ${renderAlerts()}
     <div class="tabs">
       <button class="tab ${state.tab === 'nodes' ? 'active' : ''}" data-tab="nodes">算力节点 & GPU (${state.data.nodes.length})</button>
+      <button class="tab ${state.tab === 'providers' ? 'active' : ''}" data-tab="providers">平台模板 (${getEffectiveProviders().length})</button>
       <button class="tab ${state.tab === 'jobs' ? 'active' : ''}" data-tab="jobs">后台作业 (${state.data.jobs.length})</button>
       <button class="tab ${state.tab === 'cost' ? 'active' : ''}" data-tab="cost">成本核算</button>
       <button class="tab ${state.tab === 'storage' ? 'active' : ''}" data-tab="storage">Slurm / 网盘 / 隧道</button>
@@ -609,11 +1815,94 @@ function render() {
   `;
 }
 
+function syncFieldChange(el: HTMLElement) {
+  const nodeField = el.getAttribute('data-node-field') as keyof NodeFormState | null;
+  if (nodeField) {
+    state.nodeFormDirty = true;
+    if ((el as HTMLInputElement).type === 'checkbox') {
+      (state.nodeForm as any)[nodeField] = (el as HTMLInputElement).checked;
+    } else {
+      (state.nodeForm as any)[nodeField] = (el as HTMLInputElement | HTMLSelectElement).value;
+    }
+    return;
+  }
+
+  const provField = el.getAttribute('data-prov-field') as keyof ProviderFormState | null;
+  if (provField) {
+    if ((el as HTMLInputElement).type === 'checkbox') {
+      (state.providerForm as any)[provField] = (el as HTMLInputElement).checked;
+    } else {
+      const val = (el as HTMLInputElement | HTMLSelectElement).value;
+      (state.providerForm as any)[provField] = val;
+      if (!state.providerForm.editingExisting && provField === 'form_mode') {
+        if (val === 'rental_password') {
+          state.providerForm.default_auth_type = 'password_env';
+        } else if (val === 'rental_key') {
+          state.providerForm.default_auth_type = 'key';
+        } else if (val === 'slurm_cluster') {
+          state.providerForm.category = 'slurm';
+        }
+        render();
+      }
+    }
+  }
+}
+
+document.addEventListener('input', (ev) => {
+  const el = ev.target as HTMLElement;
+  if (!el) return;
+  syncFieldChange(el);
+});
+
+document.addEventListener('change', (ev) => {
+  const el = ev.target as HTMLElement;
+  if (!el) return;
+
+  if (el.id === 'inp-provider') {
+    const newProv = (el as HTMLSelectElement).value;
+    state.nodeFormDirty = true;
+    applyProviderToNodeForm(newProv, false);
+    render();
+    return;
+  }
+
+  if (el.hasAttribute('data-node-field') || el.hasAttribute('data-prov-field')) {
+    syncFieldChange(el);
+    return;
+  }
+
+  if (el.id === 'est-preset') {
+    const val = (el as HTMLSelectElement).value;
+    state.estPreset = val;
+    const entry = state.data.catalog?.[val];
+    if (entry) {
+      state.estRate = state.estCurrency === 'USD' ? Number(entry.usd_per_gpu_hr || 0) : Number(entry.cny_per_gpu_hr || 0);
+    }
+    render();
+  } else if (el.id === 'est-rate') {
+    state.estRate = parseFloat((el as HTMLInputElement).value || '0') || 0;
+    render();
+  } else if (el.id === 'est-cur') {
+    state.estCurrency = (el as HTMLSelectElement).value;
+    const entry = state.data.catalog?.[state.estPreset];
+    if (entry) {
+      state.estRate = state.estCurrency === 'USD' ? Number(entry.usd_per_gpu_hr || 0) : Number(entry.cny_per_gpu_hr || 0);
+    }
+    render();
+  } else if (el.id === 'est-gpus') {
+    state.estGpus = Math.max(1, parseInt((el as HTMLInputElement).value || '1', 10) || 1);
+    render();
+  } else if (el.id === 'est-hours') {
+    state.estHours = Math.max(0.1, parseFloat((el as HTMLInputElement).value || '1') || 1);
+    render();
+  }
+});
+
 document.addEventListener('click', async (ev) => {
   const target = (ev.target as HTMLElement)?.closest('button');
   if (!target) return;
 
-  const tab = target.getAttribute('data-tab') as any;
+  const tab = target.getAttribute('data-tab') as TabKey | null;
   if (tab) {
     state.tab = tab;
     render();
@@ -625,7 +1914,115 @@ document.addEventListener('click', async (ev) => {
 
   if (action === 'toggle-add-node') {
     state.showAddNode = !state.showAddNode;
+    if (state.showAddNode && !state.nodeFormDirty) {
+      const initialProv =
+        state.providerFilter !== 'all'
+          ? state.providerFilter
+          : getEffectiveProviders()[0]?.provider_id || 'autodl';
+      applyProviderToNodeForm(initialProv, false);
+    }
     render();
+  } else if (action === 'goto-providers') {
+    state.tab = 'providers';
+    render();
+  } else if (action === 'filter-provider') {
+    state.providerFilter = target.getAttribute('data-provider') || 'all';
+    render();
+  } else if (action === 'toggle-provider-group') {
+    const pid = target.getAttribute('data-provider') || '';
+    if (pid) {
+      state.collapsedProviders[pid] = !state.collapsedProviders[pid];
+      render();
+    }
+  } else if (action === 'add-node-for-provider') {
+    const pid = target.getAttribute('data-provider') || '';
+    if (pid) {
+      state.nodeFormDirty = true;
+      applyProviderToNodeForm(pid, true);
+      state.tab = 'nodes';
+      state.showAddNode = true;
+      render();
+    }
+  } else if (action === 'open-new-provider') {
+    state.providerForm = createEmptyProviderForm();
+    state.showProviderForm = true;
+    state.tab = 'providers';
+    render();
+  } else if (action === 'close-provider-form') {
+    state.showProviderForm = false;
+    render();
+  } else if (action === 'edit-provider') {
+    const pid = target.getAttribute('data-provider') || '';
+    const prov = getProviderById(pid);
+    if (prov) {
+      populateProviderForm(prov);
+      state.showProviderForm = true;
+      state.tab = 'providers';
+      render();
+    }
+  } else if (action === 'submit-provider-form') {
+    const pf = state.providerForm;
+    const pid = pf.provider_id.trim();
+    const dispName = pf.display_name.trim();
+    if (!pid || !dispName) {
+      state.statusMsg = 'Error: 请填写平台 ID (provider_id) 与显示名称 (display_name)';
+      render();
+      return;
+    }
+    const patterns = pf.host_patterns
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rawBudget = pf.provider_budget_limit.trim();
+    const budgetLimit = rawBudget !== '' && !Number.isNaN(Number(rawBudget)) ? Number(rawBudget) : undefined;
+    const role = pf.form_mode === 'slurm_cluster' || pf.category === 'slurm' ? 'slurm_login' : 'direct';
+
+    const payloadArgs: Record<string, unknown> = {
+      provider_id: pid,
+      display_name: dispName,
+      category: pf.category,
+      form_mode: pf.form_mode,
+      host_patterns: patterns,
+      default_role: role,
+      default_user: pf.default_user.trim() || 'root',
+      default_port: parseInt(pf.default_port, 10) || 22,
+      default_auth_type: pf.default_auth_type,
+      default_workdir: pf.default_workdir.trim() || '~/workspace',
+      default_slurm_partition: pf.default_slurm_partition.trim(),
+      default_slurm_account: pf.default_slurm_account.trim(),
+      default_currency: pf.default_currency,
+      default_billing_mode: pf.default_billing_mode,
+      default_hourly_rate: parseFloat(pf.default_hourly_rate) || 0,
+      default_stopped_storage_hourly_rate: parseFloat(pf.default_stopped_storage_hourly_rate) || 0,
+      default_auto_shutdown_on_idle: Boolean(pf.default_auto_shutdown_on_idle),
+      apply_to_existing_nodes: Boolean(pf.apply_to_existing_nodes),
+    };
+    if (pf.default_identity_file.trim()) payloadArgs.default_identity_file = pf.default_identity_file.trim();
+    if (pf.default_password_env_var.trim()) payloadArgs.default_password_env_var = pf.default_password_env_var.trim();
+    if (pf.default_proxy_jump.trim()) payloadArgs.default_proxy_jump = pf.default_proxy_jump.trim();
+    if (budgetLimit !== undefined) payloadArgs.provider_budget_limit = budgetLimit;
+
+    const res = await callTool('octopus_app_upsert_provider', payloadArgs);
+    if (res && !res.isError) {
+      state.showProviderForm = false;
+      render();
+    }
+  } else if (action === 'apply-provider') {
+    const pid = target.getAttribute('data-provider') || '';
+    if (pid) {
+      await callTool('octopus_app_apply_provider', {
+        provider_id: pid,
+        overwrite_cost: true,
+        overwrite_lifecycle: true,
+        overwrite_workdir: false,
+        overwrite_connection: false,
+      });
+    }
+  } else if (action === 'remove-provider') {
+    const pid = target.getAttribute('data-provider') || '';
+    if (pid) {
+      await callTool('octopus_app_remove_provider', { provider_id: pid });
+    }
   } else if (action === 'refresh-all') {
     await callTool('octopus_app_refresh', { probe: false });
   } else if (action === 'probe-fleet') {
@@ -636,24 +2033,79 @@ document.addEventListener('click', async (ev) => {
   } else if (action === 'import-ssh-config') {
     await callTool('octopus_app_import_ssh_config', {});
   } else if (action === 'submit-add-node') {
-    const rawSsh = (document.getElementById('inp-ssh') as HTMLInputElement)?.value?.trim();
-    if (!rawSsh) return;
-    const nodeId = (document.getElementById('inp-node-id') as HTMLInputElement)?.value?.trim() || undefined;
-    const passEnv = (document.getElementById('inp-pass-env') as HTMLInputElement)?.value?.trim() || undefined;
-    const role = (document.getElementById('inp-role') as HTMLSelectElement)?.value || 'direct';
-    const rate = parseFloat((document.getElementById('inp-rate') as HTMLInputElement)?.value || '0') || 0;
-    const [currency, billingMode] = ((document.getElementById('inp-billing') as HTMLSelectElement)?.value || 'CNY:per_gpu').split(':');
-    await callTool('octopus_app_add_node', {
-      ssh_command: rawSsh,
-      node_id: nodeId,
-      password_env_var: passEnv,
-      role,
-      hourly_rate: rate,
-      currency,
-      billing_mode: billingMode,
-    });
-    state.showAddNode = false;
-    render();
+    const nf = state.nodeForm;
+    const prov = getProviderById(nf.provider);
+    const formMode = prov?.form_mode || 'direct_ssh';
+
+    let sshCommand = nf.ssh_command.trim();
+    let host = nf.host.trim();
+
+    if (formMode === 'slurm_cluster') {
+      // Single input #inp-host accepts either hostname or full ssh string
+      const raw = host || sshCommand;
+      if (!raw) {
+        state.statusMsg = 'Error: 请填写 Slurm 登录节点 Host 或 SSH 连接串';
+        render();
+        return;
+      }
+      if (/^ssh\s+/i.test(raw) || /\s/.test(raw) || raw.includes('@')) {
+        sshCommand = /^ssh\s+/i.test(raw) ? raw : `ssh ${raw}`;
+        host = '';
+      } else {
+        host = raw;
+        sshCommand = '';
+      }
+    } else if (formMode === 'rental_password' || formMode === 'rental_key') {
+      if (!sshCommand && !host) {
+        state.statusMsg = 'Error: 请粘贴平台 SSH 连接串';
+        render();
+        return;
+      }
+      if (sshCommand && !/^ssh\s+/i.test(sshCommand) && !/\s/.test(sshCommand) && !sshCommand.includes('@')) {
+        host = sshCommand;
+        sshCommand = '';
+      }
+    } else {
+      // direct_ssh
+      if (!sshCommand && !host) {
+        state.statusMsg = 'Error: 请填写 SSH 连接串或主机地址 (Host)';
+        render();
+        return;
+      }
+    }
+
+    const rawBudget = nf.budget_limit.trim();
+    const budgetLimit = rawBudget !== '' && !Number.isNaN(Number(rawBudget)) ? Number(rawBudget) : undefined;
+    const effectiveRole =
+      formMode === 'slurm_cluster' ? 'slurm_login' : nf.role || prov?.default_role || 'direct';
+
+    const addArgs: Record<string, unknown> = {
+      provider: nf.provider,
+      ssh_command: sshCommand,
+      host,
+      port: parseInt(nf.port, 10) || 22,
+      user: nf.user.trim() || 'root',
+      role: effectiveRole,
+      workdir: nf.workdir.trim() || prov?.default_workdir || '~/workspace',
+      hourly_rate: parseFloat(nf.hourly_rate) || 0,
+      currency: nf.currency || 'CNY',
+      billing_mode: nf.billing_mode || 'per_gpu',
+      auto_shutdown_on_idle: Boolean(nf.auto_shutdown_on_idle),
+    };
+    if (nf.node_id.trim()) addArgs.node_id = nf.node_id.trim();
+    if (nf.identity_file.trim()) addArgs.identity_file = nf.identity_file.trim();
+    if (nf.password_env_var.trim()) addArgs.password_env_var = nf.password_env_var.trim();
+    if (nf.proxy_jump.trim()) addArgs.proxy_jump = nf.proxy_jump.trim();
+    if (budgetLimit !== undefined) addArgs.budget_limit = budgetLimit;
+
+    const res = await callTool('octopus_app_add_node', addArgs);
+    if (res && !res.isError) {
+      state.showAddNode = false;
+      state.nodeForm.ssh_command = '';
+      state.nodeForm.host = '';
+      state.nodeForm.node_id = '';
+      render();
+    }
   } else if (action === 'toggle-billing') {
     const nodeId = target.getAttribute('data-node') || '';
     const isActive = target.getAttribute('data-active') === '1';
@@ -682,9 +2134,11 @@ document.addEventListener('click', async (ev) => {
         {
           type: 'text',
           text: `Octopus Fleet Snapshot: ${JSON.stringify({
-            nodes: state.data.nodes.map((n: any) => n.node_id),
+            providers: getEffectiveProviders().map((p: any) => p.provider_id),
+            nodes: state.data.nodes.map((n: any) => ({ node_id: n.node_id, provider: n.provider })),
             telemetry: state.data.telemetry,
             cost_totals: state.data.cost?.totals_by_currency,
+            cost_by_provider: state.data.cost?.by_provider,
           })}`,
           _meta: { 'com.google.antigravity/ui': { label: 'Octopus Fleet & Cost Snapshot' } },
         } as any,
@@ -745,36 +2199,6 @@ document.addEventListener('click', async (ev) => {
   }
 });
 
-document.addEventListener('change', (ev) => {
-  const el = ev.target as HTMLElement;
-  if (!el) return;
-  if (el.id === 'est-preset') {
-    const val = (el as HTMLSelectElement).value;
-    state.estPreset = val;
-    const entry = state.data.catalog?.[val];
-    if (entry) {
-      state.estRate = state.estCurrency === 'USD' ? Number(entry.usd_per_gpu_hr || 0) : Number(entry.cny_per_gpu_hr || 0);
-    }
-    render();
-  } else if (el.id === 'est-rate') {
-    state.estRate = parseFloat((el as HTMLInputElement).value || '0') || 0;
-    render();
-  } else if (el.id === 'est-cur') {
-    state.estCurrency = (el as HTMLSelectElement).value;
-    const entry = state.data.catalog?.[state.estPreset];
-    if (entry) {
-      state.estRate = state.estCurrency === 'USD' ? Number(entry.usd_per_gpu_hr || 0) : Number(entry.cny_per_gpu_hr || 0);
-    }
-    render();
-  } else if (el.id === 'est-gpus') {
-    state.estGpus = Math.max(1, parseInt((el as HTMLInputElement).value || '1', 10) || 1);
-    render();
-  } else if (el.id === 'est-hours') {
-    state.estHours = Math.max(0.1, parseFloat((el as HTMLInputElement).value || '1') || 1);
-    render();
-  }
-});
-
 // Register MCP App lifecycle handlers BEFORE connect()
 app.ontoolinput = () => {
   state.loading = true;
@@ -816,7 +2240,7 @@ async function boot() {
     }
     render();
     // Eagerly fetch initial snapshot when opened via aux_pane "+" or global sidebar
-    if (!state.data.nodes.length && !Object.keys(state.data.catalog).length) {
+    if (!state.data.nodes.length && !state.data.providers.length && !Object.keys(state.data.catalog).length) {
       await callTool('octopus_app_refresh', { probe: false });
     }
   } catch {

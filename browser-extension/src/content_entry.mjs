@@ -9,14 +9,14 @@
 import {
   parseSshCommand,
   findSshCommandsInText,
-  detectProvider,
-  defaultWorkdirForProvider,
-  defaultCurrencyForProvider,
   suggestNodeId,
   extractPrice,
   extractGpuInfo,
   buildEnrollPayload,
   normalizeBridgeStatus,
+  resolveProviderProfiles,
+  matchProviderFromProfiles,
+  applyProviderProfile,
 } from "./detector.mjs";
 
 (() => {
@@ -53,6 +53,17 @@ import {
     burnSummary: "¥0.00/h",
     activeNodeIds: new Set(),
   };
+  let providerCatalog = resolveProviderProfiles([]);
+  let initialProviderSyncTriggered = false;
+
+  function getProfileById(providerId) {
+    const id = String(providerId || "custom").trim() || "custom";
+    return (
+      providerCatalog.find((p) => p.provider_id === id) ||
+      providerCatalog.find((p) => p.provider_id === "custom") ||
+      resolveProviderProfiles([])[7]
+    );
+  }
 
   function sendBgMessage(payload) {
     return new Promise((resolve) => {
@@ -105,37 +116,46 @@ import {
 
   function upsertInstanceFromParsed(parsed, contextText) {
     const key = makeDedupeKey(parsed);
-    const provider = detectProvider(parsed, {
+    const matchedProfile = matchProviderFromProfiles(parsed, {
       pageUrl: window.location.href,
       contextText,
+      providers: providerCatalog,
     });
+    const provider = matchedProfile.provider_id;
     const price = extractPrice(contextText);
     const gpu = extractGpuInfo(contextText);
     const existing = instancesByKey.get(key);
 
     if (!existing) {
-      const entry = {
+      const baseEntry = {
         key,
         nodeId: suggestNodeId(parsed, provider),
         sshCommand: parsed.sshCommand,
-        provider,
         user: parsed.user,
         host: parsed.host,
         port: parsed.port,
         identityFile: parsed.identityFile,
         proxyJump: parsed.proxyJump,
-        workdir: defaultWorkdirForProvider(provider),
+        contextText,
         hourlyRate: price ? price.rate : 0,
-        currency: price ? price.currency : defaultCurrencyForProvider(provider),
+        scrapedHourlyRate: price ? price.rate : null,
+        scrapedCurrency: price ? price.currency : null,
         gpuModel: gpu ? gpu.gpuModel : "",
         gpuCount: gpu ? gpu.gpuCount : 1,
+        userSelectedProvider: false,
       };
+      const entry = applyProviderProfile(baseEntry, matchedProfile);
       instancesByKey.set(key, entry);
       return entry;
     }
 
-    if (!existing.hourlyRate && price) {
+    if (contextText && (!existing.contextText || contextText.length > existing.contextText.length)) {
+      existing.contextText = contextText;
+    }
+    if (!existing.scrapedHourlyRate && price) {
       existing.hourlyRate = price.rate;
+      existing.scrapedHourlyRate = price.rate;
+      existing.scrapedCurrency = price.currency;
       existing.currency = price.currency;
     }
     if (!existing.gpuModel && gpu) {
@@ -147,6 +167,52 @@ import {
       existing.sshCommand = parsed.sshCommand;
     }
     return existing;
+  }
+
+  function reconcileInstancesWithProviders() {
+    let anyUpdated = false;
+    for (const [key, inst] of instancesByKey.entries()) {
+      if (inst.userSelectedProvider) {
+        continue;
+      }
+      const prevSuggestedId = suggestNodeId(inst, inst.provider);
+      const matchedProfile = matchProviderFromProfiles(inst, {
+        pageUrl: window.location.href,
+        contextText: inst.contextText || "",
+        providers: providerCatalog,
+      });
+      const candidate = {
+        ...inst,
+        hourlyRate: inst.scrapedHourlyRate ? inst.scrapedHourlyRate : 0,
+      };
+      const updated = applyProviderProfile(candidate, matchedProfile);
+      if (!updated.nodeId || updated.nodeId === prevSuggestedId) {
+        updated.nodeId = suggestNodeId(updated, matchedProfile.provider_id);
+      }
+      instancesByKey.set(key, updated);
+      anyUpdated = true;
+    }
+    if (anyUpdated && shadowRoot && drawerOpen) {
+      renderInstanceChips();
+      const activeInst = instancesByKey.get(selectedKey);
+      if (activeInst) {
+        populateFormFromInstance(activeInst);
+      }
+    }
+  }
+
+  async function syncProvidersOnScanOnce() {
+    if (initialProviderSyncTriggered) {
+      return;
+    }
+    initialProviderSyncTriggered = true;
+    const statusRes = await sendBgMessage({ type: "OCTOPUS_GET_STATUS" });
+    if (statusRes.ok) {
+      const norm = normalizeBridgeStatus(statusRes.data);
+      providerCatalog = resolveProviderProfiles(norm.providers);
+      renderProviderSelect();
+      reconcileInstancesWithProviders();
+    }
   }
 
   function injectInlinePill(anchorEl, instanceKey) {
@@ -285,6 +351,9 @@ import {
     if (changed || instancesByKey.size !== prevCount) {
       if (!selectedKey && instancesByKey.size > 0) {
         selectedKey = instancesByKey.keys().next().value;
+      }
+      if (instancesByKey.size > 0) {
+        syncProvidersOnScanOnce();
       }
       updateFloatingBadge();
       if (drawerOpen) {
@@ -542,6 +611,20 @@ import {
           flex-direction: column;
           gap: 4px;
         }
+        .oct-provider-card {
+          padding: 10px 12px;
+          border-radius: 9px;
+          background: linear-gradient(135deg, rgba(56, 189, 248, 0.14) 0%, rgba(19, 28, 49, 0.92) 100%);
+          border: 1px solid rgba(56, 189, 248, 0.42);
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .oct-provider-card label {
+          font-size: 12px;
+          font-weight: 700;
+          color: #7dd3fc;
+        }
         .oct-field label {
           font-size: 11.5px;
           font-weight: 600;
@@ -707,6 +790,12 @@ import {
 
           <div id="oct-status-banner" class="oct-status"></div>
 
+          <div class="oct-provider-card">
+            <label for="oct-provider">算力平台 (Provider)</label>
+            <select id="oct-provider"></select>
+            <span class="oct-hint">自动匹配或手动切换平台后将套用对应的工作目录、币种、计费模式与防漏模板</span>
+          </div>
+
           <div class="oct-grid-2">
             <div class="oct-field">
               <label for="oct-node-id">节点标识 (node_id)</label>
@@ -813,22 +902,140 @@ import {
     shadowRoot.getElementById("oct-enroll-btn").addEventListener("click", handleEnrollSubmit);
     shadowRoot.getElementById("oct-stop-billing-btn").addEventListener("click", handleStopBilling);
 
+    renderProviderSelect();
+
+    shadowRoot.getElementById("oct-provider").addEventListener("change", (e) => {
+      applyProviderSelectionToDrawer(e.target.value);
+    });
+
     // Auto-derive defaults if user pastes a brand new SSH command manually
     shadowRoot.getElementById("oct-ssh-cmd").addEventListener("change", (e) => {
       const parsed = parseSshCommand(e.target.value || "");
       if (!parsed) {
         return;
       }
-      const provider = detectProvider(parsed, { pageUrl: window.location.href });
+      const matched = matchProviderFromProfiles(parsed, {
+        pageUrl: window.location.href,
+        providers: providerCatalog,
+      });
+      ensureProviderOption(matched.provider_id, matched.display_name);
+      shadowRoot.getElementById("oct-provider").value = matched.provider_id;
+      applyProviderSelectionToDrawer(matched.provider_id);
       const nodeIdInput = shadowRoot.getElementById("oct-node-id");
-      const workdirInput = shadowRoot.getElementById("oct-workdir");
       if (!nodeIdInput.value.trim()) {
-        nodeIdInput.value = suggestNodeId(parsed, provider);
-      }
-      if (!workdirInput.value.trim()) {
-        workdirInput.value = defaultWorkdirForProvider(provider);
+        nodeIdInput.value = suggestNodeId(parsed, matched.provider_id);
       }
     });
+  }
+
+  function ensureCurrencyOption(selectEl, currencyCode) {
+    if (!selectEl) {
+      return;
+    }
+    const code = String(currencyCode || "CNY")
+      .trim()
+      .toUpperCase();
+    const exists = Array.from(selectEl.options).some((opt) => opt.value === code);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = code;
+      opt.textContent = code;
+      selectEl.appendChild(opt);
+    }
+    selectEl.value = code;
+  }
+
+  function ensureProviderOption(providerId, displayName) {
+    if (!shadowRoot) {
+      return;
+    }
+    const selectEl = shadowRoot.getElementById("oct-provider");
+    if (!selectEl) {
+      return;
+    }
+    const id = String(providerId || "custom").trim() || "custom";
+    const exists = Array.from(selectEl.options).some((opt) => opt.value === id);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = `${displayName || id} (${id})`;
+      selectEl.appendChild(opt);
+    }
+  }
+
+  function renderProviderSelect() {
+    if (!shadowRoot) {
+      return;
+    }
+    const selectEl = shadowRoot.getElementById("oct-provider");
+    if (!selectEl) {
+      return;
+    }
+    const prevValue = selectEl.value;
+    selectEl.innerHTML = "";
+    for (const profile of providerCatalog) {
+      const opt = document.createElement("option");
+      opt.value = profile.provider_id;
+      opt.textContent = `${profile.display_name} (${profile.provider_id})`;
+      selectEl.appendChild(opt);
+    }
+    if (prevValue && Array.from(selectEl.options).some((o) => o.value === prevValue)) {
+      selectEl.value = prevValue;
+    }
+  }
+
+  function applyProviderSelectionToDrawer(providerId) {
+    if (!shadowRoot) {
+      return;
+    }
+    const profile = getProfileById(providerId);
+    const workdirEl = shadowRoot.getElementById("oct-workdir");
+    const currencyEl = shadowRoot.getElementById("oct-currency");
+    const billingModeEl = shadowRoot.getElementById("oct-billing-mode");
+    const autoShutdownEl = shadowRoot.getElementById("oct-auto-shutdown");
+    const rateEl = shadowRoot.getElementById("oct-rate");
+    const nodeIdEl = shadowRoot.getElementById("oct-node-id");
+    const sshCmdEl = shadowRoot.getElementById("oct-ssh-cmd");
+
+    workdirEl.value = profile.default_workdir;
+    ensureCurrencyOption(currencyEl, profile.default_currency);
+    billingModeEl.value = profile.default_billing_mode;
+    autoShutdownEl.checked = Boolean(profile.default_auto_shutdown_on_idle);
+
+    const currentRate = Number.parseFloat(rateEl.value);
+    if (
+      (!rateEl.value.trim() || !Number.isFinite(currentRate) || currentRate <= 0) &&
+      profile.default_hourly_rate > 0
+    ) {
+      rateEl.value = String(profile.default_hourly_rate);
+    }
+
+    const currentInst = instancesByKey.get(selectedKey);
+    const parsed = parseSshCommand(sshCmdEl.value || currentInst?.sshCommand || "");
+    if (parsed) {
+      const prevSuggested = currentInst ? suggestNodeId(parsed, currentInst.provider) : "";
+      if (!nodeIdEl.value.trim() || nodeIdEl.value.trim() === prevSuggested) {
+        nodeIdEl.value = suggestNodeId(parsed, profile.provider_id);
+      }
+    }
+
+    if (currentInst) {
+      currentInst.userSelectedProvider = true;
+      currentInst.provider = profile.provider_id;
+      currentInst.workdir = workdirEl.value;
+      currentInst.currency = currencyEl.value;
+      currentInst.billing_mode = billingModeEl.value;
+      currentInst.auto_shutdown_on_idle = autoShutdownEl.checked;
+      currentInst.role = profile.default_role;
+      const updatedRate = Number.parseFloat(rateEl.value);
+      if (Number.isFinite(updatedRate) && updatedRate >= 0) {
+        currentInst.hourlyRate = updatedRate;
+      }
+      if (nodeIdEl.value.trim()) {
+        currentInst.nodeId = nodeIdEl.value.trim();
+      }
+      renderInstanceChips();
+    }
   }
 
   function showStatusBanner(kind, message) {
@@ -865,11 +1072,23 @@ import {
     if (!shadowRoot || !inst) {
       return;
     }
+    const providerId = inst.provider || "custom";
+    const profile = getProfileById(providerId);
+    ensureProviderOption(providerId, profile?.display_name || providerId);
+    shadowRoot.getElementById("oct-provider").value = providerId;
     shadowRoot.getElementById("oct-node-id").value = inst.nodeId || "";
     shadowRoot.getElementById("oct-ssh-cmd").value = inst.sshCommand || "";
-    shadowRoot.getElementById("oct-workdir").value = inst.workdir || "";
+    shadowRoot.getElementById("oct-workdir").value = inst.workdir || profile.default_workdir || "";
     shadowRoot.getElementById("oct-rate").value = inst.hourlyRate ? String(inst.hourlyRate) : "";
-    shadowRoot.getElementById("oct-currency").value = inst.currency || "CNY";
+    ensureCurrencyOption(
+      shadowRoot.getElementById("oct-currency"),
+      inst.currency || profile.default_currency || "CNY"
+    );
+    shadowRoot.getElementById("oct-billing-mode").value =
+      inst.billing_mode || profile.default_billing_mode || "per_instance";
+    shadowRoot.getElementById("oct-auto-shutdown").checked = Boolean(
+      inst.auto_shutdown_on_idle ?? profile.default_auto_shutdown_on_idle
+    );
     shadowRoot.getElementById("oct-gpu-model").value = inst.gpuModel || "";
     shadowRoot.getElementById("oct-gpu-count").value = String(inst.gpuCount || 1);
   }
@@ -903,10 +1122,12 @@ import {
 
       const tag = document.createElement("span");
       tag.className = "oct-tag";
-      const sym = inst.currency === "USD" ? "$" : "¥";
+      const sym =
+        inst.currency === "USD" ? "$" : inst.currency === "CNY" ? "¥" : `${inst.currency} `;
+      const providerLabel = getProfileById(inst.provider)?.display_name || inst.provider.toUpperCase();
       tag.textContent = inst.hourlyRate
-        ? `${inst.provider.toUpperCase()} · ${sym}${inst.hourlyRate}/h`
-        : inst.provider.toUpperCase();
+        ? `${providerLabel} · ${sym}${inst.hourlyRate}/h`
+        : providerLabel;
 
       top.append(leftSpan, tag);
 
@@ -939,31 +1160,39 @@ import {
     const pill = shadowRoot.getElementById("oct-conn-pill");
     const burnLabel = shadowRoot.getElementById("oct-burn-label");
 
-    if (!bridgeState.hasToken) {
-      bridgeState.connected = false;
-      pill.className = "oct-conn-pill warn";
-      pill.textContent = "需配置配对 Token";
-      configExpanded = true;
-      syncConfigPanelVisibility();
-      return;
-    }
-
     const statusRes = await sendBgMessage({ type: "OCTOPUS_GET_STATUS" });
     if (statusRes.ok) {
       const norm = normalizeBridgeStatus(statusRes.data);
       bridgeState.connected = true;
       bridgeState.burnSummary = norm.burnSummary;
       bridgeState.activeNodeIds = norm.activeNodeIds;
+      providerCatalog = resolveProviderProfiles(norm.providers);
+      renderProviderSelect();
+      reconcileInstancesWithProviders();
+      const activeInst = instancesByKey.get(selectedKey);
+      if (activeInst) {
+        ensureProviderOption(activeInst.provider, getProfileById(activeInst.provider)?.display_name);
+        shadowRoot.getElementById("oct-provider").value = activeInst.provider || "custom";
+      }
       pill.className = "oct-conn-pill ok";
       pill.textContent = `已连接 :${bridgeState.port}`;
       burnLabel.textContent = `总速率: ${norm.burnSummary}`;
     } else {
       bridgeState.connected = false;
+      providerCatalog = resolveProviderProfiles([]);
+      renderProviderSelect();
+      const activeInst = instancesByKey.get(selectedKey);
+      if (activeInst) {
+        ensureProviderOption(activeInst.provider, getProfileById(activeInst.provider)?.display_name);
+        shadowRoot.getElementById("oct-provider").value = activeInst.provider || "custom";
+      }
       pill.className = "oct-conn-pill warn";
-      pill.textContent = statusRes.needsToken ? "Token 未授权" : "Bridge 离线";
-      if (statusRes.needsToken) {
+      if (!bridgeState.hasToken || statusRes.needsToken) {
+        pill.textContent = !bridgeState.hasToken ? "需配置配对 Token" : "Token 未授权";
         configExpanded = true;
         syncConfigPanelVisibility();
+      } else {
+        pill.textContent = "Bridge 离线";
       }
     }
   }
@@ -996,6 +1225,9 @@ import {
     let payload;
     try {
       const currentInst = instancesByKey.get(selectedKey);
+      const selectedProvider =
+        shadowRoot.getElementById("oct-provider").value || currentInst?.provider || "auto";
+      const selectedProfile = getProfileById(selectedProvider);
       payload = buildEnrollPayload(
         {
           node_id: shadowRoot.getElementById("oct-node-id").value,
@@ -1011,9 +1243,10 @@ import {
           gpu_count: shadowRoot.getElementById("oct-gpu-count").value,
           auto_shutdown_on_idle: shadowRoot.getElementById("oct-auto-shutdown").checked,
           start_billing: startBilling,
-          provider: currentInst?.provider || "auto",
+          provider: selectedProvider,
+          role: selectedProfile?.default_role,
         },
-        { pageUrl: window.location.href }
+        { pageUrl: window.location.href, providers: providerCatalog }
       );
     } catch (err) {
       showStatusBanner("err", err instanceof Error ? err.message : String(err));

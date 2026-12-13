@@ -8,6 +8,10 @@ import {
   extractInstances,
   buildEnrollPayload,
   normalizeBridgeStatus,
+  matchProviderFromProfiles,
+  applyProviderProfile,
+  resolveProviderProfiles,
+  groupNodesByProvider,
 } from "../src/detector.mjs";
 
 test("extracts AutoDL SSH command, provider, workdir, slug, CNY price, and GPU info", () => {
@@ -262,5 +266,268 @@ test("normalizeBridgeStatus handles array or map nodes and computes active fleet
   assert.equal(normalized.activeNodeIds.has("runpod-h100"), true);
   assert.match(normalized.burnSummary, /¥2\.48\/h/);
   assert.match(normalized.burnSummary, /\$5\.78\/h/);
+});
+
+test("matchProviderFromProfiles matches custom ProviderProfiles with wildcard host_patterns before built-in fallbacks", () => {
+  const aliyunPaiProfile = {
+    provider_id: "aliyun-pai",
+    display_name: "阿里云 PAI",
+    host_patterns: ["*.pai.aliyuncs.com", "10.88.*"],
+    default_workdir: "/mnt/workspace",
+    default_currency: "CNY",
+    default_billing_mode: "per_instance",
+    default_hourly_rate: 15.0,
+    default_auto_shutdown_on_idle: true,
+  };
+  const customWestAutodl = {
+    provider_id: "team-westb",
+    display_name: "Team WestB Dedicated",
+    host_patterns: ["connect.westb.seetacloud.com"],
+    default_workdir: "/root/autodl-tmp/team",
+    default_currency: "CNY",
+    default_billing_mode: "per_gpu",
+    default_hourly_rate: 6.5,
+    default_auto_shutdown_on_idle: true,
+  };
+  const builtinCustom = {
+    provider_id: "custom",
+    display_name: "Custom SSH",
+    host_patterns: [],
+    default_workdir: "~/workspace",
+    default_currency: "CNY",
+    default_billing_mode: "per_instance",
+    default_hourly_rate: 0,
+    default_auto_shutdown_on_idle: false,
+    builtin: true,
+  };
+  const builtinAutodl = {
+    provider_id: "autodl",
+    display_name: "AutoDL",
+    host_patterns: ["*.seetacloud.com", "*.autodl.com"],
+    default_workdir: "/root/autodl-tmp",
+    default_currency: "CNY",
+    default_billing_mode: "per_instance",
+    default_hourly_rate: 0,
+    default_auto_shutdown_on_idle: false,
+    builtin: true,
+  };
+
+  // Even when built-in profiles appear earlier in providers array, custom profiles match FIRST
+  const providers = [builtinAutodl, builtinCustom, aliyunPaiProfile, customWestAutodl];
+
+  const paiFqdn = parseSshCommand("ssh -p 2222 root@dsw-09.cn-shanghai.pai.aliyuncs.com");
+  const matchedFqdn = matchProviderFromProfiles(paiFqdn, {
+    pageUrl: "https://pai.console.aliyun.com/",
+    contextText: "",
+    providers,
+  });
+  assert.equal(matchedFqdn.provider_id, "aliyun-pai");
+  assert.equal(matchedFqdn.display_name, "阿里云 PAI");
+
+  // Private IP matching 10.88.* matches aliyun-pai BEFORE built-in RFC1918 -> "custom" fallback
+  const paiVpc = parseSshCommand("ssh root@10.88.16.42 -p 22");
+  const matchedVpc = matchProviderFromProfiles(paiVpc, {
+    pageUrl: "",
+    contextText: "",
+    providers,
+  });
+  assert.equal(matchedVpc.provider_id, "aliyun-pai");
+
+  // Non-matching private IP still falls back to built-in "custom"
+  const otherPrivate = parseSshCommand("ssh ubuntu@10.0.0.8 -p 2222");
+  const matchedPrivate = matchProviderFromProfiles(otherPrivate, {
+    providers,
+  });
+  assert.equal(matchedPrivate.provider_id, "custom");
+
+  // Custom override on specific seetacloud host wins over built-in *.seetacloud.com
+  const westb = parseSshCommand("ssh -p 38122 root@connect.westb.seetacloud.com");
+  const matchedWestb = matchProviderFromProfiles(westb, { providers });
+  assert.equal(matchedWestb.provider_id, "team-westb");
+
+  // Non-overridden seetacloud host still matches built-in autodl
+  const east = parseSshCommand("ssh -p 38122 root@connect.east.seetacloud.com");
+  const matchedEast = matchProviderFromProfiles(east, { providers });
+  assert.equal(matchedEast.provider_id, "autodl");
+});
+
+test("applyProviderProfile populates template defaults and fills default_hourly_rate only when no page price was scraped", () => {
+  const aliyunPaiProfile = {
+    provider_id: "aliyun-pai",
+    display_name: "阿里云 PAI",
+    host_patterns: ["*.pai.aliyuncs.com", "10.88.*"],
+    default_workdir: "/mnt/workspace",
+    default_currency: "CNY",
+    default_billing_mode: "per_gpu",
+    default_hourly_rate: 15.0,
+    default_auto_shutdown_on_idle: true,
+    default_role: "worker",
+  };
+
+  // 1. No webpage price -> fills hourlyRate from profile.default_hourly_rate
+  const unpricedCandidate = {
+    nodeId: "pai-dsw-01",
+    sshCommand: "ssh root@dsw-01.pai.aliyuncs.com",
+    user: "root",
+    host: "dsw-01.pai.aliyuncs.com",
+    port: 22,
+    hourlyRate: 0,
+  };
+  const filled = applyProviderProfile(unpricedCandidate, aliyunPaiProfile);
+  assert.equal(filled.provider, "aliyun-pai");
+  assert.equal(filled.workdir, "/mnt/workspace");
+  assert.equal(filled.currency, "CNY");
+  assert.equal(filled.billing_mode, "per_gpu");
+  assert.equal(filled.auto_shutdown_on_idle, true);
+  assert.equal(filled.role, "worker");
+  assert.equal(filled.hourlyRate, 15.0);
+
+  // 2. Webpage exposed an explicit scraped price -> preserves scraped hourlyRate!
+  const pricedCandidate = {
+    nodeId: "pai-dsw-02",
+    sshCommand: "ssh root@dsw-02.pai.aliyuncs.com",
+    user: "root",
+    host: "dsw-02.pai.aliyuncs.com",
+    port: 22,
+    hourlyRate: 21.8,
+    currency: "CNY",
+  };
+  const preserved = applyProviderProfile(pricedCandidate, aliyunPaiProfile);
+  assert.equal(preserved.provider, "aliyun-pai");
+  assert.equal(preserved.workdir, "/mnt/workspace");
+  assert.equal(preserved.currency, "CNY");
+  assert.equal(preserved.billing_mode, "per_gpu");
+  assert.equal(preserved.auto_shutdown_on_idle, true);
+  assert.equal(preserved.role, "worker");
+  assert.equal(preserved.hourlyRate, 21.8);
+
+  // 3. Slurm profile populates role = slurm_login
+  const slurmProfile = {
+    provider_id: "slurm",
+    display_name: "Slurm Cluster",
+    host_patterns: ["*.hpc.edu.cn"],
+    default_workdir: "/scratch/work",
+    default_currency: "CNY",
+    default_billing_mode: "per_instance",
+    default_hourly_rate: 0,
+    default_auto_shutdown_on_idle: false,
+    default_role: "slurm_login",
+  };
+  const slurmApplied = applyProviderProfile({ host: "login01.hpc.edu.cn" }, slurmProfile);
+  assert.equal(slurmApplied.provider, "slurm");
+  assert.equal(slurmApplied.role, "slurm_login");
+  assert.equal(slurmApplied.workdir, "/scratch/work");
+
+  // 4. extractInstances integrates custom providers end-to-end (unpriced vs priced)
+  const extracted = extractInstances(
+    [
+      "DSW Node A (A100 * 1): ssh root@dsw-a.pai.aliyuncs.com",
+      "DSW Node B (H800 * 1 | ￥28.50/时): ssh root@dsw-b.pai.aliyuncs.com",
+    ].join("\n"),
+    { providers: [aliyunPaiProfile] }
+  );
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].provider, "aliyun-pai");
+  assert.equal(extracted[0].workdir, "/mnt/workspace");
+  assert.equal(extracted[0].hourlyRate, 15.0);
+  assert.equal(extracted[0].auto_shutdown_on_idle, true);
+  assert.equal(extracted[1].provider, "aliyun-pai");
+  assert.equal(extracted[1].hourlyRate, 28.5);
+});
+
+test("normalizeBridgeStatus extracts providers array alongside nodes, activeNodeIds, and burnSummary", () => {
+  const statusPayload = {
+    ok: true,
+    nodes: [
+      {
+        node_id: "pai-a100-1",
+        host: "dsw-01.pai.aliyuncs.com",
+        port: 22,
+        provider: "aliyun-pai",
+        billing_active: true,
+        cost_policy: { hourly_rate: 15.0, currency: "CNY", billing_mode: "per_instance" },
+      },
+    ],
+    providers: [
+      {
+        provider_id: "autodl",
+        display_name: "AutoDL",
+        host_patterns: ["*.seetacloud.com", "*.autodl.com"],
+        default_workdir: "/root/autodl-tmp",
+        default_currency: "CNY",
+        default_billing_mode: "per_instance",
+        default_hourly_rate: 0,
+        default_auto_shutdown_on_idle: false,
+      },
+      {
+        provider_id: "aliyun-pai",
+        display_name: "阿里云 PAI",
+        host_patterns: ["*.pai.aliyuncs.com", "10.88.*"],
+        default_workdir: "/mnt/workspace",
+        default_currency: "CNY",
+        default_billing_mode: "per_instance",
+        default_hourly_rate: 15.0,
+        default_auto_shutdown_on_idle: true,
+      },
+    ],
+  };
+
+  const normalized = normalizeBridgeStatus(statusPayload);
+  assert.ok(Array.isArray(normalized.providers));
+  assert.equal(normalized.providers.length, 2);
+  assert.equal(normalized.providers[1].provider_id, "aliyun-pai");
+  assert.equal(normalized.providers[1].display_name, "阿里云 PAI");
+  assert.deepEqual(normalized.providers[1].host_patterns, ["*.pai.aliyuncs.com", "10.88.*"]);
+  assert.equal(normalized.providers[1].default_hourly_rate, 15.0);
+  assert.equal(normalized.nodes.length, 1);
+  assert.equal(normalized.activeNodeIds.has("pai-a100-1"), true);
+  assert.match(normalized.burnSummary, /¥15\.00\/h/);
+
+  // Fallback presets & node grouping helpers
+  const catalog = resolveProviderProfiles([]);
+  const builtinIds = catalog.map((p) => p.provider_id);
+  for (const expectedId of [
+    "autodl",
+    "runpod",
+    "vastai",
+    "featurize",
+    "matpool",
+    "lambda",
+    "slurm",
+    "custom",
+  ]) {
+    assert.ok(builtinIds.includes(expectedId), `missing built-in preset ${expectedId}`);
+  }
+
+  const groups = groupNodesByProvider(
+    [
+      { node_id: "pai-1", provider: "aliyun-pai" },
+      { node_id: "autodl-1", provider: "autodl" },
+      { node_id: "pai-2", provider: "aliyun-pai" },
+    ],
+    normalized.providers
+  );
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].provider_id, "aliyun-pai");
+  assert.equal(groups[0].display_name, "阿里云 PAI");
+  assert.equal(groups[0].nodes.length, 2);
+  assert.equal(groups[1].provider_id, "autodl");
+  assert.equal(groups[1].nodes.length, 1);
+
+  // buildEnrollPayload respects custom provider defaults and role
+  const paiEnrollPayload = buildEnrollPayload(
+    {
+      ssh_command: "ssh root@10.88.20.5 -p 22",
+      provider: "aliyun-pai",
+      auto_shutdown_on_idle: true,
+      start_billing: true,
+    },
+    { providers: normalized.providers }
+  );
+  assert.equal(paiEnrollPayload.provider, "aliyun-pai");
+  assert.equal(paiEnrollPayload.workdir, "/mnt/workspace");
+  assert.equal(paiEnrollPayload.hourly_rate, 15.0);
+  assert.equal(paiEnrollPayload.currency, "CNY");
+  assert.equal(paiEnrollPayload.role, "worker");
 });
 

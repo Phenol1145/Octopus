@@ -8,17 +8,79 @@
 
 import {
   parseSshCommand,
-  detectProvider,
-  defaultWorkdirForProvider,
   suggestNodeId,
   extractInstances,
   buildEnrollPayload,
   normalizeBridgeStatus,
+  resolveProviderProfiles,
+  matchProviderFromProfiles,
+  applyProviderProfile,
+  groupNodesByProvider,
 } from "./detector.mjs";
 
 let scannedInstances = [];
 let selectedScanIndex = -1;
 let activeTabUrl = "";
+let providerCatalog = resolveProviderProfiles([]);
+
+function getProfileById(providerId) {
+  const id = String(providerId || "custom").trim() || "custom";
+  return (
+    providerCatalog.find((p) => p.provider_id === id) ||
+    providerCatalog.find((p) => p.provider_id === "custom") ||
+    resolveProviderProfiles([])[7]
+  );
+}
+
+function ensureCurrencyOption(selectEl, currencyCode) {
+  if (!selectEl) {
+    return;
+  }
+  const code = String(currencyCode || "CNY")
+    .trim()
+    .toUpperCase();
+  const exists = Array.from(selectEl.options).some((opt) => opt.value === code);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = code;
+    opt.textContent = code;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = code;
+}
+
+function ensureProviderOption(providerId, displayName) {
+  const selectEl = document.getElementById("f-provider");
+  if (!selectEl) {
+    return;
+  }
+  const id = String(providerId || "custom").trim() || "custom";
+  const exists = Array.from(selectEl.options).some((opt) => opt.value === id);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = `${displayName || id} (${id})`;
+    selectEl.appendChild(opt);
+  }
+}
+
+function renderProviderOptions() {
+  const selectEl = document.getElementById("f-provider");
+  if (!selectEl) {
+    return;
+  }
+  const prevValue = selectEl.value;
+  selectEl.innerHTML = "";
+  for (const profile of providerCatalog) {
+    const opt = document.createElement("option");
+    opt.value = profile.provider_id;
+    opt.textContent = `${profile.display_name} (${profile.provider_id})`;
+    selectEl.appendChild(opt);
+  }
+  if (prevValue && Array.from(selectEl.options).some((o) => o.value === prevValue)) {
+    selectEl.value = prevValue;
+  }
+}
 
 function sendBg(payload) {
   return new Promise((resolve) => {
@@ -66,69 +128,104 @@ function renderRegisteredNodes(normalized) {
     return;
   }
 
-  for (const node of nodes) {
-    const nodeId = node.node_id || "unknown";
-    const isBilling = normalized.activeNodeIds.has(nodeId);
-    const activeSess = normalized.activeSessionByNode.get(nodeId);
-    const cp = node.cost_policy || {};
-    const rate = Number(activeSess?.hourly_rate ?? cp.hourly_rate ?? node.hourly_rate ?? 0);
-    const currency = String(activeSess?.currency ?? cp.currency ?? node.currency ?? "CNY").toUpperCase();
-    const sym = currency === "USD" ? "$" : "¥";
+  const groups = groupNodesByProvider(nodes, providerCatalog);
 
-    const row = document.createElement("div");
-    row.className = "node-item";
+  for (const group of groups) {
+    const groupEl = document.createElement("div");
+    groupEl.className = "provider-group";
+    groupEl.setAttribute("data-provider-group", group.provider_id);
 
-    const info = document.createElement("div");
-    info.className = "node-info";
+    const headEl = document.createElement("div");
+    headEl.className = "provider-group-head";
 
-    const title = document.createElement("div");
-    title.className = "node-name";
-    title.textContent = nodeId;
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "provider-group-title";
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = group.display_name;
+    const idTag = document.createElement("span");
+    idTag.className = "mini-tag";
+    idTag.textContent = group.provider_id;
+    titleWrap.append(nameSpan, idTag);
 
-    const providerTag = document.createElement("span");
-    providerTag.className = "mini-tag";
-    providerTag.textContent = String(node.provider || "ssh").toUpperCase();
-    title.appendChild(providerTag);
+    const activeCountInGroup = group.nodes.filter((n) =>
+      normalized.activeNodeIds.has(n.node_id)
+    ).length;
+    const countSpan = document.createElement("span");
+    countSpan.className = "provider-group-count";
+    countSpan.textContent =
+      activeCountInGroup > 0
+        ? `${activeCountInGroup} 计费中 / ${group.nodes.length} 台`
+        : `${group.nodes.length} 台`;
 
-    if (isBilling) {
-      const billTag = document.createElement("span");
-      billTag.className = "mini-tag billing";
-      billTag.textContent = rate > 0 ? `计费中 ${sym}${rate}/h` : "计费中";
-      title.appendChild(billTag);
+    headEl.append(titleWrap, countSpan);
+
+    const itemsWrap = document.createElement("div");
+    itemsWrap.className = "provider-group-items";
+
+    for (const node of group.nodes) {
+      const nodeId = node.node_id || "unknown";
+      const isBilling = normalized.activeNodeIds.has(nodeId);
+      const activeSess = normalized.activeSessionByNode.get(nodeId);
+      const cp = node.cost_policy || {};
+      const rate = Number(activeSess?.hourly_rate ?? cp.hourly_rate ?? node.hourly_rate ?? 0);
+      const currency = String(
+        activeSess?.currency ?? cp.currency ?? node.currency ?? "CNY"
+      ).toUpperCase();
+      const sym = currency === "USD" ? "$" : currency === "CNY" ? "¥" : `${currency} `;
+
+      const row = document.createElement("div");
+      row.className = "node-item";
+
+      const info = document.createElement("div");
+      info.className = "node-info";
+
+      const title = document.createElement("div");
+      title.className = "node-name";
+      title.textContent = nodeId;
+
+      if (isBilling) {
+        const billTag = document.createElement("span");
+        billTag.className = "mini-tag billing";
+        billTag.textContent = rate > 0 ? `计费中 ${sym}${rate}/h` : "计费中";
+        title.appendChild(billTag);
+      }
+
+      const sub = document.createElement("div");
+      sub.className = "node-sub mono";
+      sub.textContent = `${node.user || "root"}@${node.host || "?"}:${node.port || 22}`;
+
+      info.append(title, sub);
+      row.appendChild(info);
+
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "btn-stop";
+      stopBtn.textContent = isBilling ? "停止计费" : "已停计费";
+      stopBtn.disabled = !isBilling;
+      stopBtn.addEventListener("click", async () => {
+        stopBtn.disabled = true;
+        stopBtn.textContent = "处理中...";
+        const res = await sendBg({
+          type: "OCTOPUS_STOP_BILLING",
+          node_id: nodeId,
+          session_id: activeSess?.session_id,
+        });
+        if (res.ok) {
+          showBanner("ok", `⏹ 已停止节点 ${nodeId} 的计费会话`);
+          await refreshStatus();
+        } else {
+          stopBtn.disabled = false;
+          stopBtn.textContent = "停止计费";
+          showBanner("err", `停止计费失败: ${res.error || "未知错误"}`);
+        }
+      });
+
+      row.appendChild(stopBtn);
+      itemsWrap.appendChild(row);
     }
 
-    const sub = document.createElement("div");
-    sub.className = "node-sub mono";
-    sub.textContent = `${node.user || "root"}@${node.host || "?"}:${node.port || 22}`;
-
-    info.append(title, sub);
-    row.appendChild(info);
-
-    const stopBtn = document.createElement("button");
-    stopBtn.type = "button";
-    stopBtn.className = "btn-stop";
-    stopBtn.textContent = isBilling ? "停止计费" : "已停计费";
-    stopBtn.disabled = !isBilling;
-    stopBtn.addEventListener("click", async () => {
-      stopBtn.disabled = true;
-      stopBtn.textContent = "处理中...";
-      const res = await sendBg({
-        type: "OCTOPUS_STOP_BILLING",
-        node_id: nodeId,
-        session_id: activeSess?.session_id,
-      });
-      if (res.ok) {
-        showBanner("ok", `⏹ 已停止节点 ${nodeId} 的计费会话`);
-        await refreshStatus();
-      } else {
-        stopBtn.disabled = false;
-        stopBtn.textContent = "停止计费";
-        showBanner("err", `停止计费失败: ${res.error || "未知错误"}`);
-      }
-    });
-
-    row.appendChild(stopBtn);
-    listEl.appendChild(row);
+    groupEl.append(headEl, itemsWrap);
+    listEl.appendChild(groupEl);
   }
 }
 
@@ -138,11 +235,16 @@ async function refreshStatus() {
 
   if (res.ok) {
     const norm = normalizeBridgeStatus(res.data);
+    providerCatalog = resolveProviderProfiles(norm.providers);
+    renderProviderOptions();
     setConnIndicator("ok", `已连接 :${res.port}`);
     burnEl.textContent = norm.burnSummary;
     renderRegisteredNodes(norm);
     return;
   }
+
+  providerCatalog = resolveProviderProfiles([]);
+  renderProviderOptions();
 
   burnEl.textContent = "¥0.00/h";
   if (res.needsToken) {
@@ -153,6 +255,7 @@ async function refreshStatus() {
 }
 
 async function loadInitialConfig() {
+  renderProviderOptions();
   const cfg = await sendBg({ type: "OCTOPUS_GET_CONFIG" });
   if (cfg.ok) {
     document.getElementById("bridge-port").value = String(cfg.port || 27182);
@@ -163,16 +266,78 @@ async function loadInitialConfig() {
   await refreshStatus();
 }
 
+function applyProviderTemplateToForm(providerId) {
+  const profile = getProfileById(providerId);
+  const workdirEl = document.getElementById("f-workdir");
+  const currencyEl = document.getElementById("f-currency");
+  const billingModeEl = document.getElementById("f-billing-mode");
+  const autoShutdownEl = document.getElementById("f-auto-shutdown");
+  const rateEl = document.getElementById("f-rate");
+  const nodeIdEl = document.getElementById("f-node-id");
+  const sshCmdEl = document.getElementById("f-ssh-cmd");
+
+  workdirEl.value = profile.default_workdir;
+  ensureCurrencyOption(currencyEl, profile.default_currency);
+  billingModeEl.value = profile.default_billing_mode;
+  autoShutdownEl.checked = Boolean(profile.default_auto_shutdown_on_idle);
+
+  const currentRate = Number.parseFloat(rateEl.value);
+  if (
+    (!rateEl.value.trim() || !Number.isFinite(currentRate) || currentRate <= 0) &&
+    profile.default_hourly_rate > 0
+  ) {
+    rateEl.value = String(profile.default_hourly_rate);
+  }
+
+  const activeScan = scannedInstances[selectedScanIndex];
+  const parsed = parseSshCommand(sshCmdEl.value || activeScan?.sshCommand || "");
+  if (parsed) {
+    const prevSuggested = activeScan ? suggestNodeId(parsed, activeScan.provider) : "";
+    if (!nodeIdEl.value.trim() || nodeIdEl.value.trim() === prevSuggested) {
+      nodeIdEl.value = suggestNodeId(parsed, profile.provider_id);
+    }
+  }
+
+  if (activeScan) {
+    activeScan.provider = profile.provider_id;
+    activeScan.workdir = workdirEl.value;
+    activeScan.currency = currencyEl.value;
+    activeScan.billing_mode = billingModeEl.value;
+    activeScan.auto_shutdown_on_idle = autoShutdownEl.checked;
+    activeScan.role = profile.default_role;
+    const updatedRate = Number.parseFloat(rateEl.value);
+    if (Number.isFinite(updatedRate) && updatedRate >= 0) {
+      activeScan.hourlyRate = updatedRate;
+    }
+    if (nodeIdEl.value.trim()) {
+      activeScan.nodeId = nodeIdEl.value.trim();
+    }
+    renderScannedList();
+  }
+}
+
 function populateEnrollForm(inst) {
   document.getElementById("enroll-panel").classList.add("open");
   if (!inst) {
     return;
   }
+  const providerId = inst.provider || "custom";
+  const profile = getProfileById(providerId);
+  ensureProviderOption(providerId, profile?.display_name || providerId);
+  document.getElementById("f-provider").value = providerId;
   document.getElementById("f-node-id").value = inst.nodeId || "";
   document.getElementById("f-ssh-cmd").value = inst.sshCommand || "";
-  document.getElementById("f-workdir").value = inst.workdir || "";
+  document.getElementById("f-workdir").value = inst.workdir || profile.default_workdir || "";
   document.getElementById("f-rate").value = inst.hourlyRate ? String(inst.hourlyRate) : "";
-  document.getElementById("f-currency").value = inst.currency || "CNY";
+  ensureCurrencyOption(
+    document.getElementById("f-currency"),
+    inst.currency || profile.default_currency || "CNY"
+  );
+  document.getElementById("f-billing-mode").value =
+    inst.billing_mode || profile.default_billing_mode || "per_instance";
+  document.getElementById("f-auto-shutdown").checked = Boolean(
+    inst.auto_shutdown_on_idle ?? profile.default_auto_shutdown_on_idle
+  );
   document.getElementById("f-gpu-model").value = inst.gpuModel || "";
   document.getElementById("f-gpu-count").value = String(inst.gpuCount || 1);
 }
@@ -189,13 +354,15 @@ function renderScannedList() {
 
     const top = document.createElement("div");
     top.className = "detected-chip-top";
-    const sym = inst.currency === "USD" ? "$" : "¥";
+    const sym =
+      inst.currency === "USD" ? "$" : inst.currency === "CNY" ? "¥" : `${inst.currency} `;
     const gpuStr = inst.gpuModel ? ` · ${inst.gpuModel}×${inst.gpuCount}` : "";
+    const providerLabel = getProfileById(inst.provider)?.display_name || inst.provider.toUpperCase();
     top.innerHTML = `<span></span><span class="mini-tag"></span>`;
     top.firstChild.textContent = `${inst.nodeId}${gpuStr}`;
     top.lastChild.textContent = inst.hourlyRate
-      ? `${inst.provider.toUpperCase()} ${sym}${inst.hourlyRate}/h`
-      : inst.provider.toUpperCase();
+      ? `${providerLabel} ${sym}${inst.hourlyRate}/h`
+      : providerLabel;
 
     const cmd = document.createElement("div");
     cmd.className = "detected-chip-cmd mono";
@@ -257,6 +424,7 @@ async function handleScanActiveTab() {
     activeTabUrl = pageData?.url || tab.url || "";
     scannedInstances = extractInstances(pageData?.text || "", {
       pageUrl: activeTabUrl,
+      providers: providerCatalog,
     });
 
     if (scannedInstances.length === 0) {
@@ -288,6 +456,9 @@ async function handleEnrollSubmit() {
   let payload;
   try {
     const activeScan = scannedInstances[selectedScanIndex];
+    const selectedProvider =
+      document.getElementById("f-provider").value || activeScan?.provider || "auto";
+    const selectedProfile = getProfileById(selectedProvider);
     payload = buildEnrollPayload(
       {
         node_id: document.getElementById("f-node-id").value,
@@ -303,9 +474,10 @@ async function handleEnrollSubmit() {
         gpu_count: document.getElementById("f-gpu-count").value,
         start_billing: startBilling,
         auto_shutdown_on_idle: document.getElementById("f-auto-shutdown").checked,
-        provider: activeScan?.provider || "auto",
+        provider: selectedProvider,
+        role: selectedProfile?.default_role,
       },
-      { pageUrl: activeTabUrl }
+      { pageUrl: activeTabUrl, providers: providerCatalog }
     );
   } catch (err) {
     showBanner("err", err instanceof Error ? err.message : String(err));
@@ -364,19 +536,25 @@ document.getElementById("manual-toggle-btn").addEventListener("click", () => {
 document.getElementById("scan-tab-btn").addEventListener("click", handleScanActiveTab);
 document.getElementById("submit-enroll-btn").addEventListener("click", handleEnrollSubmit);
 
+document.getElementById("f-provider").addEventListener("change", (e) => {
+  applyProviderTemplateToForm(e.target.value);
+});
+
 document.getElementById("f-ssh-cmd").addEventListener("change", (e) => {
   const parsed = parseSshCommand(e.target.value || "");
   if (!parsed) {
     return;
   }
-  const provider = detectProvider(parsed, { pageUrl: activeTabUrl });
+  const matched = matchProviderFromProfiles(parsed, {
+    pageUrl: activeTabUrl,
+    providers: providerCatalog,
+  });
+  ensureProviderOption(matched.provider_id, matched.display_name);
+  document.getElementById("f-provider").value = matched.provider_id;
+  applyProviderTemplateToForm(matched.provider_id);
   const nodeIdEl = document.getElementById("f-node-id");
-  const workdirEl = document.getElementById("f-workdir");
   if (!nodeIdEl.value.trim()) {
-    nodeIdEl.value = suggestNodeId(parsed, provider);
-  }
-  if (!workdirEl.value.trim()) {
-    workdirEl.value = defaultWorkdirForProvider(provider);
+    nodeIdEl.value = suggestNodeId(parsed, matched.provider_id);
   }
 });
 

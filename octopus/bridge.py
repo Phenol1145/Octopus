@@ -24,7 +24,8 @@ from typing import Any
 
 from octopus import __version__
 from octopus.cost import CostLedger, suggest_gpu_rate
-from octopus.models import CostPolicy, LifecyclePolicy
+from octopus.models import ComputeNode, CostPolicy, LifecyclePolicy
+from octopus.providers import ProviderRegistry, inspect_ssh_command_explicit_fields
 from octopus.registry import NodeRegistry
 from octopus.ssh_parser import parse_ssh_command
 
@@ -125,11 +126,13 @@ class BridgeServer:
         ledger: CostLedger | None = None,
         env_path: str | Path = "~/.env",
         port: int = DEFAULT_BRIDGE_PORT,
+        provider_registry: ProviderRegistry | None = None,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.registry = registry or NodeRegistry(self.data_dir)
         self.ledger = ledger or CostLedger(self.data_dir)
+        self.provider_registry = provider_registry or ProviderRegistry(self.data_dir)
         self.env_path = Path(env_path).expanduser()
         self.requested_port = port
         self.port = port
@@ -175,7 +178,8 @@ class BridgeServer:
         if upper_method == "GET":
             if path.startswith("/api/v1/status"):
                 nodes = self.registry.list_nodes()
-                cost_sum = self.ledger.summarize(nodes=nodes)
+                providers_list = self.provider_registry.list_providers()
+                cost_sum = self.ledger.summarize(nodes=nodes, providers=providers_list)
                 totals = cost_sum.get("totals_by_currency", {})
                 active_sessions = [s.to_dict() for s in self.ledger.list_sessions(active_only=True)]
                 burn_by_cur = {
@@ -190,7 +194,10 @@ class BridgeServer:
                     "active_sessions": active_sessions,
                     "burn_rate_by_currency": burn_by_cur,
                     "nodes": [n.to_dict() for n in nodes],
+                    "providers": [p.to_dict() for p in providers_list],
                     "cost_totals": totals,
+                    "by_provider": cost_sum.get("by_provider", {}),
+                    "provider_budget_alerts": cost_sum.get("provider_budget_alerts", []),
                 }
             return 404, {"ok": False, "error": f"Unknown endpoint: {path}"}
 
@@ -208,17 +215,40 @@ class BridgeServer:
         if path == "/api/v1/nodes/parse":
             try:
                 ssh_cmd = str(payload.get("ssh_command") or payload.get("text") or "").strip()
-                node = parse_ssh_command(ssh_cmd)
+                role_in = str(payload.get("role") or "").strip()
+                explicit_fields = inspect_ssh_command_explicit_fields(ssh_cmd)
+                if role_in:
+                    explicit_fields.add("role")
+                node = parse_ssh_command(ssh_cmd, role=role_in or "direct")
+
+                req_provider = str(payload.get("provider") or "").strip()
+                if req_provider:
+                    explicit_fields.add("provider")
+                    target_pid = req_provider
+                else:
+                    target_pid = self.provider_registry.match_provider_for_host(
+                        node.host, role=role_in or "direct"
+                    )
+
+                if self.provider_registry.has_provider(target_pid):
+                    self.provider_registry.apply_provider_defaults(
+                        node,
+                        explicit_fields=explicit_fields,
+                        provider_id=target_pid,
+                    )
+                else:
+                    node.provider = target_pid
+
                 gpu_hint = str(payload.get("gpu_name") or "")
+                raw_cur = str(
+                    payload.get("currency") or node.cost_policy.currency or "CNY"
+                ).strip().upper()
+                lookup_cur = raw_cur if raw_cur in ("CNY", "USD") else "USD"
                 rate_suggestion = suggest_gpu_rate(
                     gpu_hint or "RTX 4090",
-                    currency=str(payload.get("currency") or ("CNY" if node.provider == "autodl" else "USD")),
+                    currency=lookup_cur,
                     provider=node.provider,
                 )
-                if node.provider == "autodl":
-                    node.workdir = "/root/autodl-tmp"
-                elif node.provider in ("runpod", "vastai"):
-                    node.workdir = "/workspace"
                 return 200, {
                     "ok": True,
                     "suggested_node": node.to_dict(),
@@ -230,33 +260,69 @@ class BridgeServer:
         if path == "/api/v1/nodes/enroll":
             try:
                 ssh_cmd = str(payload.get("ssh_command") or "").strip()
-                if not ssh_cmd:
+                host_in = str(payload.get("host") or "").strip()
+                if not ssh_cmd and not host_in:
                     raise ValueError("ssh_command is required")
 
                 req_node_id = str(payload.get("node_id") or "").strip() or None
-                role = str(payload.get("role") or "direct").strip()
+                role_in = str(payload.get("role") or "").strip()
                 raw_password = str(payload.get("password") or "")
                 explicit_env_var = str(payload.get("password_env_var") or "").strip() or None
 
-                parsed = parse_ssh_command(
-                    ssh_cmd,
-                    node_id=req_node_id,
-                    password_env_var=explicit_env_var,
-                    role=role,
-                )
+                explicit_fields: set[str] = set()
+                if role_in:
+                    explicit_fields.add("role")
+                if explicit_env_var:
+                    explicit_fields.update({"password_env_var", "auth_type"})
 
-                if payload.get("provider"):
-                    parsed.provider = str(payload["provider"]).strip()
+                if ssh_cmd:
+                    explicit_fields |= inspect_ssh_command_explicit_fields(ssh_cmd)
+                    parsed = parse_ssh_command(
+                        ssh_cmd,
+                        node_id=req_node_id,
+                        password_env_var=explicit_env_var,
+                        role=role_in or "direct",
+                    )
+                else:
+                    parsed = ComputeNode(
+                        node_id=req_node_id or host_in.replace(".", "-"),
+                        host=host_in,
+                        role=role_in or "direct",
+                        password_env_var=explicit_env_var,
+                        auth_type="password_env" if explicit_env_var else "key",
+                    )
+
+                if payload.get("user"):
+                    parsed.user = str(payload["user"]).strip()
+                    explicit_fields.add("user")
+                if payload.get("port") not in (None, ""):
+                    parsed.port = int(payload["port"])
+                    explicit_fields.add("port")
+                if payload.get("identity_file"):
+                    parsed.identity_file = str(payload["identity_file"]).strip()
+                    explicit_fields.update({"identity_file", "auth_type"})
+                if payload.get("proxy_jump"):
+                    parsed.proxy_jump = str(payload["proxy_jump"]).strip()
+                    explicit_fields.add("proxy_jump")
+
+                req_provider = str(payload.get("provider") or "").strip()
+                if req_provider:
+                    parsed.provider = req_provider
+                    explicit_fields.add("provider")
+                    target_pid = req_provider
+                else:
+                    target_pid = self.provider_registry.match_provider_for_host(
+                        parsed.host,
+                        role=parsed.role if "role" in explicit_fields else "direct",
+                    )
 
                 if payload.get("workdir"):
                     parsed.workdir = str(payload["workdir"]).strip()
-                elif parsed.provider == "autodl":
-                    parsed.workdir = "/root/autodl-tmp"
-                elif parsed.provider in ("runpod", "vastai"):
-                    parsed.workdir = "/workspace"
+                    explicit_fields.add("workdir")
 
                 if isinstance(payload.get("tags"), list):
                     parsed.tags = [str(t).strip() for t in payload["tags"] if str(t).strip()]
+                    explicit_fields.add("tags")
 
                 # Write plaintext password directly to local ~/.env (0600), NEVER to nodes.json
                 if raw_password:
@@ -264,6 +330,7 @@ class BridgeServer:
                     upsert_env_secret(self.env_path, target_var, raw_password)
                     parsed.auth_type = "password_env"
                     parsed.password_env_var = target_var
+                    explicit_fields.update({"auth_type", "password_env_var"})
 
                 budget_raw = payload.get("budget_limit")
                 budget_val = float(budget_raw) if budget_raw not in (None, "") else None
@@ -271,22 +338,46 @@ class BridgeServer:
                 gpu_count_val = int(gpu_count_raw) if gpu_count_raw not in (None, "") else None
 
                 parsed.cost_policy = CostPolicy(
-                    hourly_rate=float(payload.get("hourly_rate") or 0.0),
-                    currency=str(payload.get("currency") or ("CNY" if parsed.provider == "autodl" else "USD")).upper(),
-                    billing_mode=str(payload.get("billing_mode") or "per_instance"),
-                    stopped_storage_hourly_rate=float(payload.get("stopped_storage_hourly_rate") or 0.0),
                     gpu_count_override=gpu_count_val,
                     budget_limit=budget_val,
                 )
-                parsed.lifecycle = LifecyclePolicy(
-                    idle_gpu_util_threshold=float(payload.get("idle_gpu_util_threshold") or 5.0),
-                    idle_timeout_minutes=int(payload.get("idle_timeout_minutes") or 15),
-                    auto_shutdown_on_idle=bool(payload.get("auto_shutdown_on_idle", False)),
-                    shutdown_command=str(
-                        payload.get("shutdown_command")
-                        or ("shutdown -h now" if parsed.provider == "autodl" else "sudo -n shutdown -h now || shutdown -h now")
-                    ),
-                )
+                if payload.get("hourly_rate") not in (None, ""):
+                    parsed.cost_policy.hourly_rate = float(payload["hourly_rate"])
+                    explicit_fields.add("hourly_rate")
+                if payload.get("currency") not in (None, ""):
+                    parsed.cost_policy.currency = str(payload["currency"]).strip().upper()
+                    explicit_fields.add("currency")
+                if payload.get("billing_mode") not in (None, ""):
+                    parsed.cost_policy.billing_mode = str(payload["billing_mode"]).strip()
+                    explicit_fields.add("billing_mode")
+                if payload.get("stopped_storage_hourly_rate") not in (None, ""):
+                    parsed.cost_policy.stopped_storage_hourly_rate = float(
+                        payload["stopped_storage_hourly_rate"]
+                    )
+                    explicit_fields.add("stopped_storage_hourly_rate")
+
+                parsed.lifecycle = LifecyclePolicy()
+                if payload.get("idle_gpu_util_threshold") not in (None, ""):
+                    parsed.lifecycle.idle_gpu_util_threshold = float(payload["idle_gpu_util_threshold"])
+                    explicit_fields.add("idle_gpu_util_threshold")
+                if payload.get("idle_timeout_minutes") not in (None, ""):
+                    parsed.lifecycle.idle_timeout_minutes = int(payload["idle_timeout_minutes"])
+                    explicit_fields.add("idle_timeout_minutes")
+                if "auto_shutdown_on_idle" in payload and payload["auto_shutdown_on_idle"] is not None:
+                    parsed.lifecycle.auto_shutdown_on_idle = bool(payload["auto_shutdown_on_idle"])
+                    explicit_fields.add("auto_shutdown_on_idle")
+                if payload.get("shutdown_command"):
+                    parsed.lifecycle.shutdown_command = str(payload["shutdown_command"]).strip()
+                    explicit_fields.add("shutdown_command")
+
+                if self.provider_registry.has_provider(target_pid):
+                    self.provider_registry.apply_provider_defaults(
+                        parsed,
+                        explicit_fields=explicit_fields,
+                        provider_id=target_pid,
+                    )
+                else:
+                    parsed.provider = target_pid
 
                 saved = self.registry.upsert_node(parsed)
 

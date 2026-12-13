@@ -15,7 +15,7 @@ import time
 from typing import Any
 import uuid
 
-from octopus.models import BillingSession, ComputeNode
+from octopus.models import BillingSession, ComputeNode, ProviderProfile
 
 
 def _provider_rates(
@@ -552,8 +552,9 @@ class CostLedger:
         project: str | None = None,
         node_id: str | None = None,
         now_ts: float | None = None,
+        providers: list[ProviderProfile] | None = None,
     ) -> dict[str, Any]:
-        """Aggregate multi-currency spend by currency, node, and project, and evaluate budget alerts."""
+        """Aggregate multi-currency spend by currency, node, provider, and project, and evaluate budget alerts."""
         with self._lock:
             self._load_locked()
             ref_now = float(now_ts if now_ts is not None else time.time())
@@ -565,11 +566,16 @@ class CostLedger:
                 and (node_id is None or s.node_id == node_id)
             ]
 
+            node_provider_map: dict[str, str] = {
+                n.node_id: (n.provider or "custom") for n in (nodes or [])
+            }
+
             totals_by_currency: dict[str, dict[str, float]] = {}
             node_currency_buckets: dict[str, dict[str, dict[str, float]]] = {}
             node_session_counts: dict[str, int] = {}
             proj_currency_buckets: dict[str, dict[str, dict[str, float]]] = {}
             proj_session_counts: dict[str, int] = {}
+            by_provider: dict[str, dict[str, dict[str, float]]] = {}
             computed_sessions: list[dict[str, Any]] = []
             active_session_count = 0
 
@@ -591,6 +597,12 @@ class CostLedger:
                 if cur not in node_cur_map:
                     node_cur_map[cur] = _empty_currency_bucket()
                 _accumulate_bucket(node_cur_map[cur], row, is_open)
+
+                pid = node_provider_map.get(nid, "custom")
+                prov_cur_map = by_provider.setdefault(pid, {})
+                if cur not in prov_cur_map:
+                    prov_cur_map[cur] = _empty_currency_bucket()
+                _accumulate_bucket(prov_cur_map[cur], row, is_open)
 
                 proj = s.project
                 proj_session_counts[proj] = proj_session_counts.get(proj, 0) + 1
@@ -651,13 +663,50 @@ class CostLedger:
                             }
                         )
 
+            provider_budget_alerts: list[dict[str, Any]] = []
+            if providers:
+                for prof in providers:
+                    limit = prof.provider_budget_limit
+                    if limit is None or limit <= 0:
+                        continue
+                    prof_cur = (prof.default_currency or "CNY").strip().upper()
+                    spent = (
+                        by_provider.get(prof.provider_id, {})
+                        .get(prof_cur, {})
+                        .get("total_cost", 0.0)
+                    )
+                    ratio = round(spent / float(limit), 6)
+                    if ratio >= 0.8:
+                        severity = "critical" if ratio >= 1.0 else "warn"
+                        pct = round((spent / float(limit)) * 100.0, 2)
+                        provider_budget_alerts.append(
+                            {
+                                "provider_id": prof.provider_id,
+                                "display_name": prof.display_name,
+                                "currency": prof_cur,
+                                "spent": round(spent, 4),
+                                "budget_limit": round(float(limit), 4),
+                                "pct": pct,
+                                "usage_pct": pct,
+                                "severity": severity,
+                                "level": severity,
+                                "message": (
+                                    f"Provider '{prof.display_name}' ({prof.provider_id}) spend "
+                                    f"{spent:.2f} {prof_cur} is at {pct:.1f}% of budget "
+                                    f"{float(limit):.2f} {prof_cur} ({severity})."
+                                ),
+                            }
+                        )
+
             return {
                 "totals_by_currency": totals_by_currency,
                 "by_node": by_node,
+                "by_provider": by_provider,
                 "by_project": by_project,
                 "active_session_count": active_session_count,
                 "sessions": computed_sessions,
                 "budget_alerts": budget_alerts,
+                "provider_budget_alerts": provider_budget_alerts,
             }
 
     @staticmethod

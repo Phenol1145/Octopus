@@ -39,7 +39,8 @@ digraph octopus_routing {
 
 | Phase | Octopus Tooling & Mandatory Practice |
 | :--- | :--- |
-| **1. Register & Probe** | `octopus_add_node` / `octopus_import_ssh_config` -> `octopus_probe_gpus` (check free VRAM, idle GPUs, and fast data disk: e.g. `/root/autodl-tmp` on AutoDL instead of small 30GB `/root` system disk). |
+| **0. Provider Templates** | Configure shared defaults per provider via `octopus_provider_list` / `octopus_provider_upsert` (built-in `autodl`, `runpod`, `vastai`, `featurize`, `matpool`, `lambda`, `slurm`, `custom`, or custom providers like `pku-hpc` / `aliyun-pai` with `host_patterns`, `default_proxy_jump`, `default_workdir`, and `provider_budget_limit`). Use `octopus_provider_apply` to batch-sync updated policies across existing nodes. |
+| **1. Register & Probe** | `octopus_add_node` (inherits matching `ProviderProfile` defaults automatically!) / `octopus_import_ssh_config` -> `octopus_probe_gpus` (check free VRAM, idle GPUs, and fast data disk: e.g. `/root/autodl-tmp` on AutoDL instead of small 30GB `/root` system disk). |
 | **2. Cost Preflight** | `octopus_cost_estimate` before long runs; `octopus_cost_start` (or `start_billing=True` on job launch) to track active vs. idle spend and budget limits. |
 | **3. Data & Code Staging** | Use `octopus_sync` (`direction="push"`) for lightweight code. For datasets/checkpoints > 500 MB, transfer directly between cloud storage and GPU nodes via `octopus_webdav_transfer` or `octopus_rclone_transfer` — never upload multi-GB datasets N times from the user's laptop. |
 | **4. Smoke -> Parallel Launch** | Run a 1–2 step preflight check first to catch OOM/import bugs in seconds. Fan out independent ablations concurrently via `octopus_launch_parallel_jobs` (`tmux`/`nohup`), binding specific idle `gpu_indices`. |

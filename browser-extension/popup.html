@@ -297,6 +297,52 @@
     .enroll-panel.open {
       display: flex;
     }
+    .provider-select-box {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.13) 0%, rgba(14, 22, 40, 0.9) 100%);
+      border: 1px solid rgba(56, 189, 248, 0.38);
+      gap: 4px;
+    }
+    .provider-select-box label {
+      color: #7dd3fc;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .provider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 9px;
+      background: rgba(9, 14, 26, 0.55);
+      border: 1px solid #1a253a;
+    }
+    .provider-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 0 2px;
+    }
+    .provider-group-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #cbd5e1;
+    }
+    .provider-group-count {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .provider-group-items {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
     .check-row {
       display: flex;
       align-items: center;
@@ -415,6 +461,11 @@
       <div id="detected-container" class="detected-list"></div>
 
       <div id="enroll-panel" class="enroll-panel">
+        <div class="field provider-select-box">
+          <label for="f-provider">算力平台 (Provider)</label>
+          <select id="f-provider"></select>
+        </div>
+
         <div class="grid-equal">
           <div class="field">
             <label for="f-node-id">节点 ID (node_id)</label>

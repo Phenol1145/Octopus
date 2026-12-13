@@ -5,6 +5,8 @@ import json
 
 from octopus.bridge import BridgeServer, ensure_bridge_token, upsert_env_secret
 from octopus.cost import CostLedger
+from octopus.models import ProviderProfile
+from octopus.providers import ProviderRegistry
 from octopus.registry import NodeRegistry
 from octopus.transport import load_env_secrets
 
@@ -135,3 +137,82 @@ def test_bridge_server_auth_enroll_parse_and_stop_billing(tmp_path):
     assert code == 200
     assert stopped["ok"] is True
     assert stopped["stopped_count"] == 1
+
+
+def test_bridge_server_provider_registry_status_parse_and_enroll_defaults(tmp_path):
+    data_dir = tmp_path / "data_prov"
+    env_file = tmp_path / ".env_prov"
+    registry = NodeRegistry(data_dir)
+    ledger = CostLedger(data_dir)
+    prov_reg = ProviderRegistry(data_dir)
+    prov_reg.upsert_provider(
+        ProviderProfile(
+            provider_id="pku-hpc",
+            display_name="PKU HPC Slurm Cluster",
+            category="slurm",
+            form_mode="slurm_cluster",
+            host_patterns=["*.hpc.pku.edu.cn", "162.105.*"],
+            default_role="slurm_login",
+            default_user="stu2026",
+            default_proxy_jump="bastion.pku.edu.cn",
+            default_workdir="/lustre/stu2026/work",
+            default_currency="CNY",
+            default_billing_mode="per_gpu",
+            default_hourly_rate=0.0,
+        )
+    )
+
+    server = BridgeServer(
+        data_dir=data_dir,
+        registry=registry,
+        ledger=ledger,
+        env_path=env_file,
+        port=0,
+        provider_registry=prov_reg,
+    )
+    hdrs = {"X-Octopus-Token": server.token}
+
+    # 1. GET /api/v1/status includes providers catalog
+    code, st = server.handle_api_request("GET", "/api/v1/status", hdrs)
+    assert code == 200
+    prov_ids = {p["provider_id"] for p in st["providers"]}
+    assert {"autodl", "runpod", "slurm", "pku-hpc"}.issubset(prov_ids)
+
+    # 2. POST /api/v1/nodes/parse matches custom host_patterns and applies template defaults
+    code, parsed_pku = server.handle_api_request(
+        "POST",
+        "/api/v1/nodes/parse",
+        hdrs,
+        json.dumps({"ssh_command": "ssh login01.hpc.pku.edu.cn"}),
+    )
+    assert code == 200
+    suggested = parsed_pku["suggested_node"]
+    assert suggested["provider"] == "pku-hpc"
+    assert suggested["role"] == "slurm_login"
+    assert suggested["user"] == "stu2026"
+    assert suggested["proxy_jump"] == "bastion.pku.edu.cn"
+    assert suggested["workdir"] == "/lustre/stu2026/work"
+
+    # 3. POST /api/v1/nodes/enroll inherits custom provider defaults while keeping explicit overrides
+    code, enrolled_pku = server.handle_api_request(
+        "POST",
+        "/api/v1/nodes/enroll",
+        hdrs,
+        json.dumps(
+            {
+                "ssh_command": "ssh 162.105.88.10",
+                "node_id": "pku-login-1",
+                "hourly_rate": 1.25,
+            }
+        ),
+    )
+    assert code == 200
+    node_pku = enrolled_pku["node"]
+    assert node_pku["provider"] == "pku-hpc"
+    assert node_pku["role"] == "slurm_login"
+    assert node_pku["user"] == "stu2026"
+    assert node_pku["proxy_jump"] == "bastion.pku.edu.cn"
+    assert node_pku["workdir"] == "/lustre/stu2026/work"
+    assert node_pku["cost_policy"]["currency"] == "CNY"
+    assert node_pku["cost_policy"]["billing_mode"] == "per_gpu"
+    assert node_pku["cost_policy"]["hourly_rate"] == 1.25

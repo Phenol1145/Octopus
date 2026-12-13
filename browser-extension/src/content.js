@@ -259,6 +259,280 @@
   function normalizeGpuModel(raw) {
     return raw.trim().replace(/\s+/g, " ");
   }
+  var BUILTIN_PROVIDER_PROFILES = Object.freeze([
+    Object.freeze({
+      provider_id: "autodl",
+      display_name: "AutoDL",
+      host_patterns: Object.freeze(["*.seetacloud.com", "*.autodl.com", "*.autodl.pro"]),
+      default_workdir: "/root/autodl-tmp",
+      default_currency: "CNY",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "runpod",
+      display_name: "RunPod",
+      host_patterns: Object.freeze(["*.runpod.io"]),
+      default_workdir: "/workspace",
+      default_currency: "USD",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "vastai",
+      display_name: "Vast.ai",
+      host_patterns: Object.freeze(["*.vast.ai"]),
+      default_workdir: "/workspace",
+      default_currency: "USD",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "featurize",
+      display_name: "Featurize",
+      host_patterns: Object.freeze(["*.featurize.cn"]),
+      default_workdir: "/home/featurize/work",
+      default_currency: "CNY",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "matpool",
+      display_name: "Matpool",
+      host_patterns: Object.freeze(["*.matpool.com"]),
+      default_workdir: "~/workspace",
+      default_currency: "CNY",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "lambda",
+      display_name: "Lambda",
+      host_patterns: Object.freeze(["*.lambdalabs.com", "*.lambda.ai"]),
+      default_workdir: "~/workspace",
+      default_currency: "USD",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "slurm",
+      display_name: "Slurm Cluster",
+      host_patterns: Object.freeze([]),
+      default_workdir: "~/workspace",
+      default_currency: "CNY",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "slurm_login",
+      builtin: true
+    }),
+    Object.freeze({
+      provider_id: "custom",
+      display_name: "Custom SSH",
+      host_patterns: Object.freeze([]),
+      default_workdir: "~/workspace",
+      default_currency: "CNY",
+      default_billing_mode: "per_instance",
+      default_hourly_rate: 0,
+      default_auto_shutdown_on_idle: false,
+      default_role: "worker",
+      builtin: true
+    })
+  ]);
+  var BUILTIN_PROFILE_BY_ID = new Map(
+    BUILTIN_PROVIDER_PROFILES.map((p) => [p.provider_id, p])
+  );
+  function normalizeProviderProfile(raw) {
+    if (!raw || typeof raw !== "object") {
+      return null;
+    }
+    const providerId = String(raw.provider_id ?? raw.id ?? "").trim();
+    if (!providerId) {
+      return null;
+    }
+    const builtinBase = BUILTIN_PROFILE_BY_ID.get(providerId);
+    const displayName = String(raw.display_name ?? raw.name ?? builtinBase?.display_name ?? providerId).trim() || providerId;
+    const hostPatterns = Array.isArray(raw.host_patterns) ? raw.host_patterns.map((p) => String(p ?? "").trim()).filter(Boolean) : builtinBase ? [...builtinBase.host_patterns] : [];
+    const defaultWorkdir = String(
+      raw.default_workdir ?? raw.workdir ?? builtinBase?.default_workdir ?? defaultWorkdirForProvider(providerId)
+    ).trim() || "~/workspace";
+    const defaultCurrency = String(
+      raw.default_currency ?? raw.currency ?? builtinBase?.default_currency ?? defaultCurrencyForProvider(providerId)
+    ).trim().toUpperCase() || "CNY";
+    const defaultBillingMode = (raw.default_billing_mode ?? raw.billing_mode ?? builtinBase?.default_billing_mode) === "per_gpu" ? "per_gpu" : "per_instance";
+    const parsedRate = Number(
+      raw.default_hourly_rate ?? raw.hourly_rate ?? builtinBase?.default_hourly_rate ?? 0
+    );
+    const defaultHourlyRate = Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : 0;
+    const defaultAutoShutdown = Boolean(
+      raw.default_auto_shutdown_on_idle ?? raw.auto_shutdown_on_idle ?? builtinBase?.default_auto_shutdown_on_idle ?? false
+    );
+    const defaultRole = String(
+      raw.default_role ?? raw.role ?? builtinBase?.default_role ?? (providerId === "slurm" ? "slurm_login" : "worker")
+    ).trim() || "worker";
+    const isBuiltin = typeof raw.builtin === "boolean" ? raw.builtin : typeof raw.is_builtin === "boolean" ? raw.is_builtin : Boolean(builtinBase);
+    return {
+      ...raw,
+      provider_id: providerId,
+      display_name: displayName,
+      host_patterns: hostPatterns,
+      default_workdir: defaultWorkdir,
+      default_currency: defaultCurrency,
+      default_billing_mode: defaultBillingMode,
+      default_hourly_rate: defaultHourlyRate,
+      default_auto_shutdown_on_idle: defaultAutoShutdown,
+      default_role: defaultRole,
+      builtin: isBuiltin
+    };
+  }
+  function resolveProviderProfiles(providers = []) {
+    const rawList = Array.isArray(providers) ? providers : providers && typeof providers === "object" ? Object.values(providers) : [];
+    const byId = /* @__PURE__ */ new Map();
+    const orderedIds = [];
+    for (const item of rawList) {
+      const norm = normalizeProviderProfile(item);
+      if (!norm) {
+        continue;
+      }
+      if (!byId.has(norm.provider_id)) {
+        orderedIds.push(norm.provider_id);
+      }
+      byId.set(norm.provider_id, norm);
+    }
+    for (const builtin of BUILTIN_PROVIDER_PROFILES) {
+      if (!byId.has(builtin.provider_id)) {
+        orderedIds.push(builtin.provider_id);
+        byId.set(builtin.provider_id, normalizeProviderProfile(builtin));
+      }
+    }
+    return orderedIds.map((id) => byId.get(id));
+  }
+  function globMatchHost(host, pattern) {
+    const cleanHost = String(host || "").trim().toLowerCase();
+    const cleanPattern = String(pattern || "").trim().toLowerCase();
+    if (!cleanHost || !cleanPattern) {
+      return false;
+    }
+    if (cleanPattern.startsWith(".") && !cleanPattern.includes("*") && !cleanPattern.includes("?")) {
+      return cleanHost.endsWith(cleanPattern) || cleanHost === cleanPattern.slice(1);
+    }
+    const escaped = cleanPattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return new RegExp(`^${escaped}$`, "i").test(cleanHost);
+  }
+  function matchesAnyHostPattern(hosts, patterns) {
+    if (!Array.isArray(patterns) || patterns.length === 0) {
+      return false;
+    }
+    for (const h of hosts) {
+      if (!h) {
+        continue;
+      }
+      for (const pat of patterns) {
+        if (globMatchHost(h, pat)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function extractJumpHosts(proxyJump) {
+    if (!proxyJump || typeof proxyJump !== "string") {
+      return [];
+    }
+    return proxyJump.split(",").map((hop) => {
+      const trimmed = hop.trim();
+      const withoutUser = trimmed.includes("@") ? trimmed.split("@").pop() : trimmed;
+      return (withoutUser || "").split(":")[0].trim().toLowerCase();
+    }).filter(Boolean);
+  }
+  function extractHostnameFromUrl(pageUrl) {
+    if (!pageUrl || typeof pageUrl !== "string") {
+      return "";
+    }
+    try {
+      return new URL(pageUrl).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  function matchProviderFromProfiles(parsedSsh, { pageUrl = "", contextText = "", providers = [] } = {}) {
+    const parsed = typeof parsedSsh === "string" ? parseSshCommand(parsedSsh) : parsedSsh || {};
+    const catalog = resolveProviderProfiles(providers);
+    const byId = new Map(catalog.map((p) => [p.provider_id, p]));
+    const customProfiles = catalog.filter((p) => !p.builtin);
+    const builtinProfiles = catalog.filter((p) => p.builtin);
+    const sshHost = String(parsed?.host || "").trim().toLowerCase();
+    const sshAndJumpHosts = [sshHost, ...extractJumpHosts(parsed?.proxyJump)].filter(Boolean);
+    if (sshAndJumpHosts.length > 0) {
+      for (const profile of customProfiles) {
+        if (matchesAnyHostPattern(sshAndJumpHosts, profile.host_patterns)) {
+          return profile;
+        }
+      }
+    }
+    if (sshHost) {
+      for (const profile of builtinProfiles) {
+        if (matchesAnyHostPattern([sshHost], profile.host_patterns)) {
+          return profile;
+        }
+      }
+    }
+    if (!PRIVATE_IPV4_RE.test(sshHost) && !parsed?.proxyJump) {
+      const pageHost = extractHostnameFromUrl(pageUrl);
+      const lowerUrl = String(pageUrl || "").toLowerCase();
+      const lowerCtx = String(contextText || "").toLowerCase();
+      for (const profile of customProfiles) {
+        if (pageHost && matchesAnyHostPattern([pageHost], profile.host_patterns)) {
+          return profile;
+        }
+        const pid = profile.provider_id.toLowerCase();
+        if (pid.length >= 3 && (lowerUrl.includes(pid) || lowerCtx.includes(pid))) {
+          return profile;
+        }
+      }
+    }
+    const fallbackId = detectProvider(parsed, { pageUrl, contextText });
+    return byId.get(fallbackId) || byId.get("custom") || normalizeProviderProfile(BUILTIN_PROVIDER_PROFILES[7]);
+  }
+  function applyProviderProfile(candidate = {}, profile = null) {
+    const normProfile = typeof profile === "string" ? normalizeProviderProfile(BUILTIN_PROFILE_BY_ID.get(profile) || { provider_id: profile }) : normalizeProviderProfile(profile) || normalizeProviderProfile(BUILTIN_PROFILE_BY_ID.get("custom"));
+    const existingRate = Number(candidate?.hourlyRate ?? 0);
+    const hasExplicitWebpagePrice = Number.isFinite(existingRate) && existingRate > 0;
+    const hourlyRate = hasExplicitWebpagePrice ? existingRate : normProfile.default_hourly_rate;
+    const currency = hasExplicitWebpagePrice && candidate?.scrapedCurrency ? String(candidate.scrapedCurrency).toUpperCase() : normProfile.default_currency;
+    const next = {
+      ...candidate,
+      provider: normProfile.provider_id,
+      workdir: normProfile.default_workdir,
+      currency,
+      billing_mode: normProfile.default_billing_mode,
+      auto_shutdown_on_idle: Boolean(normProfile.default_auto_shutdown_on_idle),
+      role: normProfile.default_role,
+      hourlyRate
+    };
+    if (!next.nodeId && next.host) {
+      next.nodeId = suggestNodeId(next, normProfile.provider_id);
+    }
+    return next;
+  }
   function detectProvider(parsedSsh, { pageUrl = "", contextText = "" } = {}) {
     const host = (parsedSsh?.host || "").toLowerCase();
     const url = (pageUrl || "").toLowerCase();
@@ -354,21 +628,34 @@
       return sanitizeSlug(port !== 22 ? `${provider}-${sub}-${port}` : `${provider}-${sub}`);
     }
     const hostLabel = /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.replace(/\./g, "-") : host.split(".")[0];
+    if (provider && provider !== "custom") {
+      return sanitizeSlug(
+        port !== 22 ? `${provider}-${hostLabel}-${port}` : `${provider}-${hostLabel}`
+      );
+    }
     return sanitizeSlug(port !== 22 ? `ssh-${hostLabel}-${port}` : `ssh-${hostLabel}`);
   }
-  function buildEnrollPayload(form = {}, { pageUrl = "" } = {}) {
+  function buildEnrollPayload(form = {}, { pageUrl = "", providers = [] } = {}) {
     const rawSsh = String(form.ssh_command || "").trim();
     const parsed = parseSshCommand(rawSsh);
     if (!parsed) {
       throw new Error("请输入合法的 SSH 登录命令（例如: ssh -p 38122 root@connect.westb.seetacloud.com）");
     }
-    const provider = form.provider && form.provider !== "auto" ? String(form.provider).trim() : detectProvider(parsed, { pageUrl });
+    const catalog = resolveProviderProfiles(providers);
+    const byId = new Map(catalog.map((p) => [p.provider_id, p]));
+    const provider = form.provider && form.provider !== "auto" ? String(form.provider).trim() : matchProviderFromProfiles(parsed, { pageUrl, providers: catalog }).provider_id;
+    const profile = byId.get(provider);
     const nodeId = sanitizeSlug(String(form.node_id || "").trim()) || suggestNodeId(parsed, provider);
-    const workdir = String(form.workdir || "").trim() || defaultWorkdirForProvider(provider);
-    const parsedRate = Number.parseFloat(String(form.hourly_rate ?? "0"));
-    const hourlyRate = Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : 0;
-    const currency = String(form.currency || defaultCurrencyForProvider(provider)).trim().toUpperCase();
-    const billingMode = form.billing_mode === "per_gpu" ? "per_gpu" : "per_instance";
+    const workdir = String(form.workdir || "").trim() || profile?.default_workdir || defaultWorkdirForProvider(provider);
+    const parsedRate = Number.parseFloat(String(form.hourly_rate ?? ""));
+    const hourlyRate = Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : profile?.default_hourly_rate ?? 0;
+    const currency = String(
+      form.currency || profile?.default_currency || defaultCurrencyForProvider(provider)
+    ).trim().toUpperCase();
+    const billingMode = (form.billing_mode || profile?.default_billing_mode) === "per_gpu" ? "per_gpu" : "per_instance";
+    const role = String(
+      form.role || profile?.default_role || (provider === "slurm" ? "slurm_login" : "worker")
+    ).trim();
     let budgetLimit = null;
     if (form.budget_limit !== void 0 && form.budget_limit !== null && String(form.budget_limit).trim() !== "") {
       const b = Number.parseFloat(String(form.budget_limit));
@@ -394,6 +681,7 @@
       identity_file: parsed.identityFile,
       proxy_jump: parsed.proxyJump,
       provider,
+      role,
       password,
       workdir,
       hourly_rate: hourlyRate,
@@ -474,8 +762,16 @@
     } else if (typeof data?.burn_rate === "number" && data.burn_rate > 0) {
       burnSummary = formatCurrencyBurn(String(data?.currency || "CNY").toUpperCase(), data.burn_rate);
     }
+    let rawProviders = [];
+    if (Array.isArray(data?.providers)) {
+      rawProviders = data.providers;
+    } else if (data?.providers && typeof data.providers === "object") {
+      rawProviders = Object.values(data.providers);
+    }
+    const providers = rawProviders.map(normalizeProviderProfile).filter(Boolean);
     return {
       nodes: rawNodes,
+      providers,
       activeNodeIds,
       activeSessionByNode,
       burnSummary
@@ -514,6 +810,12 @@
       burnSummary: "¥0.00/h",
       activeNodeIds: /* @__PURE__ */ new Set()
     };
+    let providerCatalog = resolveProviderProfiles([]);
+    let initialProviderSyncTriggered = false;
+    function getProfileById(providerId) {
+      const id = String(providerId || "custom").trim() || "custom";
+      return providerCatalog.find((p) => p.provider_id === id) || providerCatalog.find((p) => p.provider_id === "custom") || resolveProviderProfiles([])[7];
+    }
     function sendBgMessage(payload) {
       return new Promise((resolve) => {
         try {
@@ -561,35 +863,44 @@
     }
     function upsertInstanceFromParsed(parsed, contextText) {
       const key = makeDedupeKey(parsed);
-      const provider = detectProvider(parsed, {
+      const matchedProfile = matchProviderFromProfiles(parsed, {
         pageUrl: window.location.href,
-        contextText
+        contextText,
+        providers: providerCatalog
       });
+      const provider = matchedProfile.provider_id;
       const price = extractPrice(contextText);
       const gpu = extractGpuInfo(contextText);
       const existing = instancesByKey.get(key);
       if (!existing) {
-        const entry = {
+        const baseEntry = {
           key,
           nodeId: suggestNodeId(parsed, provider),
           sshCommand: parsed.sshCommand,
-          provider,
           user: parsed.user,
           host: parsed.host,
           port: parsed.port,
           identityFile: parsed.identityFile,
           proxyJump: parsed.proxyJump,
-          workdir: defaultWorkdirForProvider(provider),
+          contextText,
           hourlyRate: price ? price.rate : 0,
-          currency: price ? price.currency : defaultCurrencyForProvider(provider),
+          scrapedHourlyRate: price ? price.rate : null,
+          scrapedCurrency: price ? price.currency : null,
           gpuModel: gpu ? gpu.gpuModel : "",
-          gpuCount: gpu ? gpu.gpuCount : 1
+          gpuCount: gpu ? gpu.gpuCount : 1,
+          userSelectedProvider: false
         };
+        const entry = applyProviderProfile(baseEntry, matchedProfile);
         instancesByKey.set(key, entry);
         return entry;
       }
-      if (!existing.hourlyRate && price) {
+      if (contextText && (!existing.contextText || contextText.length > existing.contextText.length)) {
+        existing.contextText = contextText;
+      }
+      if (!existing.scrapedHourlyRate && price) {
         existing.hourlyRate = price.rate;
+        existing.scrapedHourlyRate = price.rate;
+        existing.scrapedCurrency = price.currency;
         existing.currency = price.currency;
       }
       if (!existing.gpuModel && gpu) {
@@ -601,6 +912,50 @@
         existing.sshCommand = parsed.sshCommand;
       }
       return existing;
+    }
+    function reconcileInstancesWithProviders() {
+      let anyUpdated = false;
+      for (const [key, inst] of instancesByKey.entries()) {
+        if (inst.userSelectedProvider) {
+          continue;
+        }
+        const prevSuggestedId = suggestNodeId(inst, inst.provider);
+        const matchedProfile = matchProviderFromProfiles(inst, {
+          pageUrl: window.location.href,
+          contextText: inst.contextText || "",
+          providers: providerCatalog
+        });
+        const candidate = {
+          ...inst,
+          hourlyRate: inst.scrapedHourlyRate ? inst.scrapedHourlyRate : 0
+        };
+        const updated = applyProviderProfile(candidate, matchedProfile);
+        if (!updated.nodeId || updated.nodeId === prevSuggestedId) {
+          updated.nodeId = suggestNodeId(updated, matchedProfile.provider_id);
+        }
+        instancesByKey.set(key, updated);
+        anyUpdated = true;
+      }
+      if (anyUpdated && shadowRoot && drawerOpen) {
+        renderInstanceChips();
+        const activeInst = instancesByKey.get(selectedKey);
+        if (activeInst) {
+          populateFormFromInstance(activeInst);
+        }
+      }
+    }
+    async function syncProvidersOnScanOnce() {
+      if (initialProviderSyncTriggered) {
+        return;
+      }
+      initialProviderSyncTriggered = true;
+      const statusRes = await sendBgMessage({ type: "OCTOPUS_GET_STATUS" });
+      if (statusRes.ok) {
+        const norm = normalizeBridgeStatus(statusRes.data);
+        providerCatalog = resolveProviderProfiles(norm.providers);
+        renderProviderSelect();
+        reconcileInstancesWithProviders();
+      }
     }
     function injectInlinePill(anchorEl, instanceKey) {
       if (!anchorEl || !anchorEl.parentNode) {
@@ -720,6 +1075,9 @@
       if (changed || instancesByKey.size !== prevCount) {
         if (!selectedKey && instancesByKey.size > 0) {
           selectedKey = instancesByKey.keys().next().value;
+        }
+        if (instancesByKey.size > 0) {
+          syncProvidersOnScanOnce();
         }
         updateFloatingBadge();
         if (drawerOpen) {
@@ -968,6 +1326,20 @@
           flex-direction: column;
           gap: 4px;
         }
+        .oct-provider-card {
+          padding: 10px 12px;
+          border-radius: 9px;
+          background: linear-gradient(135deg, rgba(56, 189, 248, 0.14) 0%, rgba(19, 28, 49, 0.92) 100%);
+          border: 1px solid rgba(56, 189, 248, 0.42);
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .oct-provider-card label {
+          font-size: 12px;
+          font-weight: 700;
+          color: #7dd3fc;
+        }
         .oct-field label {
           font-size: 11.5px;
           font-weight: 600;
@@ -1133,6 +1505,12 @@
 
           <div id="oct-status-banner" class="oct-status"></div>
 
+          <div class="oct-provider-card">
+            <label for="oct-provider">算力平台 (Provider)</label>
+            <select id="oct-provider"></select>
+            <span class="oct-hint">自动匹配或手动切换平台后将套用对应的工作目录、币种、计费模式与防漏模板</span>
+          </div>
+
           <div class="oct-grid-2">
             <div class="oct-field">
               <label for="oct-node-id">节点标识 (node_id)</label>
@@ -1235,21 +1613,124 @@
       shadowRoot.getElementById("oct-save-cfg-btn").addEventListener("click", handleSaveBridgeConfig);
       shadowRoot.getElementById("oct-enroll-btn").addEventListener("click", handleEnrollSubmit);
       shadowRoot.getElementById("oct-stop-billing-btn").addEventListener("click", handleStopBilling);
+      renderProviderSelect();
+      shadowRoot.getElementById("oct-provider").addEventListener("change", (e) => {
+        applyProviderSelectionToDrawer(e.target.value);
+      });
       shadowRoot.getElementById("oct-ssh-cmd").addEventListener("change", (e) => {
         const parsed = parseSshCommand(e.target.value || "");
         if (!parsed) {
           return;
         }
-        const provider = detectProvider(parsed, { pageUrl: window.location.href });
+        const matched = matchProviderFromProfiles(parsed, {
+          pageUrl: window.location.href,
+          providers: providerCatalog
+        });
+        ensureProviderOption(matched.provider_id, matched.display_name);
+        shadowRoot.getElementById("oct-provider").value = matched.provider_id;
+        applyProviderSelectionToDrawer(matched.provider_id);
         const nodeIdInput = shadowRoot.getElementById("oct-node-id");
-        const workdirInput = shadowRoot.getElementById("oct-workdir");
         if (!nodeIdInput.value.trim()) {
-          nodeIdInput.value = suggestNodeId(parsed, provider);
-        }
-        if (!workdirInput.value.trim()) {
-          workdirInput.value = defaultWorkdirForProvider(provider);
+          nodeIdInput.value = suggestNodeId(parsed, matched.provider_id);
         }
       });
+    }
+    function ensureCurrencyOption(selectEl, currencyCode) {
+      if (!selectEl) {
+        return;
+      }
+      const code = String(currencyCode || "CNY").trim().toUpperCase();
+      const exists = Array.from(selectEl.options).some((opt) => opt.value === code);
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = code;
+        opt.textContent = code;
+        selectEl.appendChild(opt);
+      }
+      selectEl.value = code;
+    }
+    function ensureProviderOption(providerId, displayName) {
+      if (!shadowRoot) {
+        return;
+      }
+      const selectEl = shadowRoot.getElementById("oct-provider");
+      if (!selectEl) {
+        return;
+      }
+      const id = String(providerId || "custom").trim() || "custom";
+      const exists = Array.from(selectEl.options).some((opt) => opt.value === id);
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = `${displayName || id} (${id})`;
+        selectEl.appendChild(opt);
+      }
+    }
+    function renderProviderSelect() {
+      if (!shadowRoot) {
+        return;
+      }
+      const selectEl = shadowRoot.getElementById("oct-provider");
+      if (!selectEl) {
+        return;
+      }
+      const prevValue = selectEl.value;
+      selectEl.innerHTML = "";
+      for (const profile of providerCatalog) {
+        const opt = document.createElement("option");
+        opt.value = profile.provider_id;
+        opt.textContent = `${profile.display_name} (${profile.provider_id})`;
+        selectEl.appendChild(opt);
+      }
+      if (prevValue && Array.from(selectEl.options).some((o) => o.value === prevValue)) {
+        selectEl.value = prevValue;
+      }
+    }
+    function applyProviderSelectionToDrawer(providerId) {
+      if (!shadowRoot) {
+        return;
+      }
+      const profile = getProfileById(providerId);
+      const workdirEl = shadowRoot.getElementById("oct-workdir");
+      const currencyEl = shadowRoot.getElementById("oct-currency");
+      const billingModeEl = shadowRoot.getElementById("oct-billing-mode");
+      const autoShutdownEl = shadowRoot.getElementById("oct-auto-shutdown");
+      const rateEl = shadowRoot.getElementById("oct-rate");
+      const nodeIdEl = shadowRoot.getElementById("oct-node-id");
+      const sshCmdEl = shadowRoot.getElementById("oct-ssh-cmd");
+      workdirEl.value = profile.default_workdir;
+      ensureCurrencyOption(currencyEl, profile.default_currency);
+      billingModeEl.value = profile.default_billing_mode;
+      autoShutdownEl.checked = Boolean(profile.default_auto_shutdown_on_idle);
+      const currentRate = Number.parseFloat(rateEl.value);
+      if ((!rateEl.value.trim() || !Number.isFinite(currentRate) || currentRate <= 0) && profile.default_hourly_rate > 0) {
+        rateEl.value = String(profile.default_hourly_rate);
+      }
+      const currentInst = instancesByKey.get(selectedKey);
+      const parsed = parseSshCommand(sshCmdEl.value || currentInst?.sshCommand || "");
+      if (parsed) {
+        const prevSuggested = currentInst ? suggestNodeId(parsed, currentInst.provider) : "";
+        if (!nodeIdEl.value.trim() || nodeIdEl.value.trim() === prevSuggested) {
+          nodeIdEl.value = suggestNodeId(parsed, profile.provider_id);
+        }
+      }
+      if (currentInst) {
+        currentInst.userSelectedProvider = true;
+        currentInst.provider = profile.provider_id;
+        currentInst.workdir = workdirEl.value;
+        currentInst.currency = currencyEl.value;
+        currentInst.billing_mode = billingModeEl.value;
+        currentInst.auto_shutdown_on_idle = autoShutdownEl.checked;
+        currentInst.role = profile.default_role;
+        const updatedRate = Number.parseFloat(rateEl.value);
+        if (Number.isFinite(updatedRate) && updatedRate >= 0) {
+          currentInst.hourlyRate = updatedRate;
+        }
+        if (nodeIdEl.value.trim()) {
+          currentInst.nodeId = nodeIdEl.value.trim();
+        }
+        renderInstanceChips();
+      }
     }
     function showStatusBanner(kind, message) {
       if (!shadowRoot) {
@@ -1282,11 +1763,22 @@
       if (!shadowRoot || !inst) {
         return;
       }
+      const providerId = inst.provider || "custom";
+      const profile = getProfileById(providerId);
+      ensureProviderOption(providerId, profile?.display_name || providerId);
+      shadowRoot.getElementById("oct-provider").value = providerId;
       shadowRoot.getElementById("oct-node-id").value = inst.nodeId || "";
       shadowRoot.getElementById("oct-ssh-cmd").value = inst.sshCommand || "";
-      shadowRoot.getElementById("oct-workdir").value = inst.workdir || "";
+      shadowRoot.getElementById("oct-workdir").value = inst.workdir || profile.default_workdir || "";
       shadowRoot.getElementById("oct-rate").value = inst.hourlyRate ? String(inst.hourlyRate) : "";
-      shadowRoot.getElementById("oct-currency").value = inst.currency || "CNY";
+      ensureCurrencyOption(
+        shadowRoot.getElementById("oct-currency"),
+        inst.currency || profile.default_currency || "CNY"
+      );
+      shadowRoot.getElementById("oct-billing-mode").value = inst.billing_mode || profile.default_billing_mode || "per_instance";
+      shadowRoot.getElementById("oct-auto-shutdown").checked = Boolean(
+        inst.auto_shutdown_on_idle ?? profile.default_auto_shutdown_on_idle
+      );
       shadowRoot.getElementById("oct-gpu-model").value = inst.gpuModel || "";
       shadowRoot.getElementById("oct-gpu-count").value = String(inst.gpuCount || 1);
     }
@@ -1314,8 +1806,9 @@
         leftSpan.textContent = `${inst.nodeId}${gpuBadge}`;
         const tag = document.createElement("span");
         tag.className = "oct-tag";
-        const sym = inst.currency === "USD" ? "$" : "¥";
-        tag.textContent = inst.hourlyRate ? `${inst.provider.toUpperCase()} · ${sym}${inst.hourlyRate}/h` : inst.provider.toUpperCase();
+        const sym = inst.currency === "USD" ? "$" : inst.currency === "CNY" ? "¥" : `${inst.currency} `;
+        const providerLabel = getProfileById(inst.provider)?.display_name || inst.provider.toUpperCase();
+        tag.textContent = inst.hourlyRate ? `${providerLabel} · ${sym}${inst.hourlyRate}/h` : providerLabel;
         top.append(leftSpan, tag);
         const meta = document.createElement("div");
         meta.className = "oct-chip-meta";
@@ -1342,30 +1835,39 @@
       }
       const pill = shadowRoot.getElementById("oct-conn-pill");
       const burnLabel = shadowRoot.getElementById("oct-burn-label");
-      if (!bridgeState.hasToken) {
-        bridgeState.connected = false;
-        pill.className = "oct-conn-pill warn";
-        pill.textContent = "需配置配对 Token";
-        configExpanded = true;
-        syncConfigPanelVisibility();
-        return;
-      }
       const statusRes = await sendBgMessage({ type: "OCTOPUS_GET_STATUS" });
       if (statusRes.ok) {
         const norm = normalizeBridgeStatus(statusRes.data);
         bridgeState.connected = true;
         bridgeState.burnSummary = norm.burnSummary;
         bridgeState.activeNodeIds = norm.activeNodeIds;
+        providerCatalog = resolveProviderProfiles(norm.providers);
+        renderProviderSelect();
+        reconcileInstancesWithProviders();
+        const activeInst = instancesByKey.get(selectedKey);
+        if (activeInst) {
+          ensureProviderOption(activeInst.provider, getProfileById(activeInst.provider)?.display_name);
+          shadowRoot.getElementById("oct-provider").value = activeInst.provider || "custom";
+        }
         pill.className = "oct-conn-pill ok";
         pill.textContent = `已连接 :${bridgeState.port}`;
         burnLabel.textContent = `总速率: ${norm.burnSummary}`;
       } else {
         bridgeState.connected = false;
+        providerCatalog = resolveProviderProfiles([]);
+        renderProviderSelect();
+        const activeInst = instancesByKey.get(selectedKey);
+        if (activeInst) {
+          ensureProviderOption(activeInst.provider, getProfileById(activeInst.provider)?.display_name);
+          shadowRoot.getElementById("oct-provider").value = activeInst.provider || "custom";
+        }
         pill.className = "oct-conn-pill warn";
-        pill.textContent = statusRes.needsToken ? "Token 未授权" : "Bridge 离线";
-        if (statusRes.needsToken) {
+        if (!bridgeState.hasToken || statusRes.needsToken) {
+          pill.textContent = !bridgeState.hasToken ? "需配置配对 Token" : "Token 未授权";
           configExpanded = true;
           syncConfigPanelVisibility();
+        } else {
+          pill.textContent = "Bridge 离线";
         }
       }
     }
@@ -1395,6 +1897,8 @@
       let payload;
       try {
         const currentInst = instancesByKey.get(selectedKey);
+        const selectedProvider = shadowRoot.getElementById("oct-provider").value || currentInst?.provider || "auto";
+        const selectedProfile = getProfileById(selectedProvider);
         payload = buildEnrollPayload(
           {
             node_id: shadowRoot.getElementById("oct-node-id").value,
@@ -1410,9 +1914,10 @@
             gpu_count: shadowRoot.getElementById("oct-gpu-count").value,
             auto_shutdown_on_idle: shadowRoot.getElementById("oct-auto-shutdown").checked,
             start_billing: startBilling,
-            provider: currentInst?.provider || "auto"
+            provider: selectedProvider,
+            role: selectedProfile?.default_role
           },
-          { pageUrl: window.location.href }
+          { pageUrl: window.location.href, providers: providerCatalog }
         );
       } catch (err) {
         showStatusBanner("err", err instanceof Error ? err.message : String(err));

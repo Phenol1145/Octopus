@@ -47,6 +47,49 @@ class LifecyclePolicy:
 
 
 @dataclass
+class ProviderProfile:
+    provider_id: str
+    display_name: str
+    builtin: bool = False
+    category: str = "rental"  # "rental" | "slurm" | "self_hosted" | "cloud"
+    form_mode: str = "rental_password"  # "rental_password" | "rental_key" | "slurm_cluster" | "direct_ssh"
+    host_patterns: list[str] = field(default_factory=list)
+    default_role: str = "direct"  # "direct" | "slurm_login"
+    default_user: str = "root"
+    default_port: int = 22
+    default_auth_type: str = "key"  # "key" | "password_env" | "ssh_config"
+    default_identity_file: str | None = None
+    default_password_env_var: str | None = None
+    default_proxy_jump: str | None = None
+    extra_ssh_opts: list[str] = field(default_factory=list)
+    default_workdir: str = "~/workspace"
+    shared_fs_dir: str | None = None
+    default_setup_commands: list[str] = field(default_factory=list)
+    default_slurm_partition: str = ""
+    default_slurm_account: str = ""
+    default_slurm_qos: str = ""
+    default_tags: list[str] = field(default_factory=list)
+    default_currency: str = "CNY"
+    default_billing_mode: str = "per_gpu"  # "per_gpu" | "per_instance"
+    default_hourly_rate: float = 0.0
+    default_stopped_storage_hourly_rate: float = 0.0
+    provider_budget_limit: float | None = None
+    default_idle_gpu_util_threshold: float = 5.0
+    default_idle_timeout_minutes: int = 15
+    default_auto_shutdown_on_idle: bool = False
+    default_shutdown_command: str = "sudo -n shutdown -h now || shutdown -h now"
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProviderProfile:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
 class ComputeNode:
     node_id: str
     host: str

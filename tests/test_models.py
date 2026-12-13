@@ -9,11 +9,35 @@ from octopus.models import (
     GpuTelemetry,
     LifecyclePolicy,
     NodeTelemetry,
+    ProviderProfile,
     RemoteJob,
     SlurmJobSpec,
     SlurmJobStatus,
     StorageProfile,
 )
+
+
+def test_provider_profile_roundtrip():
+    prof = ProviderProfile(
+        provider_id="pku-hpc",
+        display_name="PKU HPC Slurm Cluster",
+        builtin=False,
+        category="slurm",
+        form_mode="slurm_cluster",
+        host_patterns=["*.hpc.pku.edu.cn", "162.105.*"],
+        default_role="slurm_login",
+        default_user="stu2026",
+        default_proxy_jump="bastion.pku.edu.cn",
+        default_workdir="/lustre/stu2026/work",
+        default_slurm_partition="gpu-a800",
+        default_slurm_account="ai_lab",
+        default_currency="CNY",
+        provider_budget_limit=500.0,
+    )
+    raw = prof.to_dict()
+    assert raw["provider_id"] == "pku-hpc"
+    assert raw["host_patterns"] == ["*.hpc.pku.edu.cn", "162.105.*"]
+    assert ProviderProfile.from_dict(raw) == prof
 
 
 def test_compute_node_roundtrip_and_safe_view():

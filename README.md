@@ -6,8 +6,8 @@
 
 **Multi-Tentacle SSH Cloud Compute, GPU Telemetry, Slurm, Cloud-Drive & Cost Accounting Plugin for Antigravity**
 
-[![version](https://img.shields.io/badge/version-0.1.0-0ea5e9)](pyproject.toml)
-[![tests](https://img.shields.io/badge/tests-107%20passed-10b981)](tests/)
+[![version](https://img.shields.io/badge/version-0.2.0-0ea5e9)](pyproject.toml)
+[![tests](https://img.shields.io/badge/tests-119%20passed-10b981)](tests/)
 [![python](https://img.shields.io/badge/python-3.11%2B-3b82f6)](pyproject.toml)
 [![mcp-app](https://img.shields.io/badge/MCP%20App-SEP--1865-8b5cf6)](ui/)
 [![chrome-mv3](https://img.shields.io/badge/Browser%20Companion-Manifest%20V3-f59e0b)](browser-extension/)
@@ -81,8 +81,9 @@ cd Octopus
 
 | Domain | MCP Tools | Highlights |
 | :--- | :--- | :--- |
-| **Interactive Side-Pane UI** | `octopus_dashboard` | Live GPU VRAM/utilization bars, active/stopped jobs, log viewer, CNY/USD burn rate, cost calculator & CSV export (`aux_pane` & `global`) |
-| **Node Pool & SSH Config** | `octopus_add_node`, `octopus_import_ssh_config`, `octopus_list_nodes`, `octopus_remove_node`, `octopus_bridge_info` | Parses rental SSH strings, `~/.ssh/config`, `ProxyJump`, `ControlMaster` multiplexing, auto-sets `/root/autodl-tmp` on AutoDL |
+| **Interactive Side-Pane UI** | `octopus_dashboard` | Provider-grouped collapsible fleet cards, dynamic per-provider forms, GPU VRAM/utilization bars, job logs, CNY/USD burn rate & CSV export (`aux_pane` & `global`) |
+| **Provider Templates** | `octopus_provider_list`, `octopus_provider_upsert`, `octopus_provider_remove`, `octopus_provider_apply` | Built-in (`autodl`, `runpod`, `vastai`, `featurize`, `matpool`, `lambda`, `slurm`, `custom`) + custom providers (`host_patterns`, shared ProxyJump/SSH keys, `provider_budget_limit` & batch sync) |
+| **Node Pool & SSH Config** | `octopus_add_node`, `octopus_import_ssh_config`, `octopus_list_nodes`, `octopus_remove_node`, `octopus_bridge_info` | Auto-inherits matched `ProviderProfile` defaults; parses rental SSH strings, `~/.ssh/config`, `ProxyJump`, `ControlMaster` multiplexing |
 | **GPU Probe & Lifecycle** | `octopus_probe_gpus`, `octopus_shutdown_node` | Single-roundtrip `nvidia-smi` + CPU/RAM/disk probe, automatic idle GPU picker (`pick_idle_gpus`), idle-burn alerts & shutdown hooks |
 | **Parallel Exec & Tunnels** | `octopus_exec`, `octopus_exec_parallel`, `octopus_tunnel` | Broadcast or per-node command fan-out; detached local port forwarding (`localhost:6006 -> remote:6006`) for TensorBoard/Jupyter |
 | **Detached Background Jobs** | `octopus_launch_job`, `octopus_launch_parallel_jobs`, `octopus_job_status`, `octopus_job_logs`, `octopus_stop_job` | `tmux` primary + `nohup` container fallback, `CUDA_VISIBLE_DEVICES` binding, exit-code capture, optional post-run `auto_shutdown` |
@@ -111,7 +112,8 @@ Octopus/
 ├── bin/octopus-mcp              # FastMCP stdio launcher
 ├── assets/logo.png              # 512x512 transparent plugin icon
 ├── octopus/                     # Python 3.11+ core engine
-│   ├── models.py                # Shared dataclasses & JSON serialization
+│   ├── models.py                # Shared dataclasses (ComputeNode, ProviderProfile, CostPolicy, ...)
+│   ├── providers.py             # Built-in & custom ProviderProfile registry, host_patterns & batch propagation
 │   ├── ssh_parser.py            # Rental SSH string & ~/.ssh/config parser
 │   ├── registry.py              # Atomic nodes.json registry
 │   ├── transport.py             # Async SSH runner, 0700 SSH_ASKPASS, parallel fan-out & tunnels
@@ -134,7 +136,7 @@ Octopus/
 │   ├── octopus-compute/SKILL.md
 │   └── octopus-credentials/SKILL.md
 ├── rules/AGENTS.md              # Always-on security, parallelism & cost-hygiene guardrails
-└── tests/                       # 98 Python pytest tests (+ 9 Node tests in browser-extension/tests/)
+└── tests/                       # 107 Python pytest tests (+ 12 Node tests in browser-extension/tests/)
 ```
 
 ---
@@ -154,10 +156,10 @@ Octopus/
 ## Development
 
 ```bash
-# Run full Python TDD test suite (98 tests)
+# Run full Python TDD test suite (107 tests)
 python3 -m pytest -v
 
-# Run Browser Companion detector & payload test suite (9 tests)
+# Run Browser Companion detector & provider-sync test suite (12 tests)
 node --test browser-extension/tests/detector.test.mjs
 
 # Rebuild single-file MCP App UI (ui/dist/dashboard.html)

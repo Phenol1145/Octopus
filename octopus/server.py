@@ -22,8 +22,14 @@ from octopus.models import (
     CostPolicy,
     LifecyclePolicy,
     NodeTelemetry,
+    ProviderProfile,
     SlurmJobSpec,
     StorageProfile,
+)
+from octopus.providers import (
+    BUILTIN_PROVIDERS,
+    ProviderRegistry,
+    inspect_ssh_command_explicit_fields,
 )
 from octopus.registry import NodeRegistry
 from octopus.slurm import SlurmClient
@@ -61,6 +67,7 @@ class OctopusContext:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.env_path = Path(env_path).expanduser()
         self.registry = NodeRegistry(self.data_dir)
+        self.providers = ProviderRegistry(self.data_dir)
         self.runner = runner or SSHTransport(self.data_dir, env_path=self.env_path)
         self.ledger = CostLedger(self.data_dir)
         self.jobs = JobManager(self.data_dir)
@@ -73,6 +80,7 @@ class OctopusContext:
             ledger=self.ledger,
             env_path=self.env_path,
             port=bridge_port,
+            provider_registry=self.providers,
         )
         if start_bridge:
             self.bridge.start_in_thread()
@@ -103,6 +111,7 @@ class OctopusContext:
 
     def build_dashboard_state(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         nodes = self.registry.list_nodes()
+        providers_list = self.providers.list_providers()
         idle_alerts = []
         for n in nodes:
             tel = self.latest_telemetry.get(n.node_id)
@@ -112,9 +121,10 @@ class OctopusContext:
                 )
         payload: dict[str, Any] = {
             "nodes": [n.to_dict() for n in nodes],
+            "providers": [p.to_dict() for p in providers_list],
             "telemetry": {k: v.to_dict() for k, v in self.latest_telemetry.items()},
             "jobs": [j.to_dict() for j in self.jobs.list_jobs()],
-            "cost": self.ledger.summarize(nodes=nodes),
+            "cost": self.ledger.summarize(nodes=nodes, providers=providers_list),
             "catalog": GPU_PRICE_CATALOG,
             "storage_profiles": [p.to_dict() for p in self.storage_registry.list_profiles()],
             "tunnels": self.runner.list_tunnels() if hasattr(self.runner, "list_tunnels") else [],
@@ -200,87 +210,322 @@ def create_octopus_server(
         return _tool_result(msg, state)
 
     @mcp.tool()
+    def octopus_provider_list(category: str | None = None) -> dict[str, Any]:
+        """List built-in and custom compute ProviderProfiles along with registered node counts per provider."""
+        provs = ctx.providers.list_providers(category=category)
+        all_nodes = ctx.registry.list_nodes()
+        node_counts: dict[str, int] = {p.provider_id: 0 for p in provs}
+        for n in all_nodes:
+            if category is None or n.provider in node_counts:
+                node_counts[n.provider] = node_counts.get(n.provider, 0) + 1
+        return {
+            "count": len(provs),
+            "providers": [p.to_dict() for p in provs],
+            "node_counts": node_counts,
+        }
+
+    @mcp.tool()
+    def octopus_provider_upsert(
+        provider_id: str,
+        display_name: str = "",
+        category: str | None = None,
+        form_mode: str | None = None,
+        host_patterns: list[str] | None = None,
+        default_role: str | None = None,
+        default_user: str | None = None,
+        default_port: int | None = None,
+        default_auth_type: str | None = None,
+        default_identity_file: str | None = None,
+        default_password_env_var: str | None = None,
+        default_proxy_jump: str | None = None,
+        extra_ssh_opts: list[str] | None = None,
+        default_workdir: str | None = None,
+        shared_fs_dir: str | None = None,
+        default_setup_commands: list[str] | None = None,
+        default_slurm_partition: str | None = None,
+        default_slurm_account: str | None = None,
+        default_slurm_qos: str | None = None,
+        default_tags: list[str] | None = None,
+        default_currency: str | None = None,
+        default_billing_mode: str | None = None,
+        default_hourly_rate: float | None = None,
+        default_stopped_storage_hourly_rate: float | None = None,
+        provider_budget_limit: float | None = None,
+        default_idle_gpu_util_threshold: float | None = None,
+        default_idle_timeout_minutes: int | None = None,
+        default_auto_shutdown_on_idle: bool | None = None,
+        default_shutdown_command: str | None = None,
+        description: str | None = None,
+        apply_to_existing_nodes: bool = False,
+    ) -> dict[str, Any]:
+        """Create a custom ProviderProfile (e.g. university Slurm cluster, enterprise GPU cloud) or override built-in provider defaults."""
+        pid = provider_id.strip()
+        if not pid:
+            raise ValueError("provider_id must not be empty")
+
+        if ctx.providers.has_provider(pid):
+            prof = ctx.providers.get_provider(pid)
+            if display_name.strip():
+                prof.display_name = display_name.strip()
+        else:
+            eff_cat = (category or "rental").strip()
+            inferred_mode = (
+                "slurm_cluster"
+                if eff_cat == "slurm"
+                else ("direct_ssh" if eff_cat == "self_hosted" else "rental_password")
+            )
+            inferred_role = "slurm_login" if eff_cat == "slurm" else "direct"
+            prof = ProviderProfile(
+                provider_id=pid,
+                display_name=display_name.strip() or pid,
+                category=eff_cat,
+                form_mode=inferred_mode,
+                default_role=inferred_role,
+            )
+
+        if category is not None:
+            prof.category = category
+        if form_mode is not None:
+            prof.form_mode = form_mode
+        if host_patterns is not None:
+            prof.host_patterns = list(host_patterns)
+        if default_role is not None:
+            prof.default_role = default_role
+        if default_user is not None:
+            prof.default_user = default_user
+        if default_port is not None:
+            prof.default_port = int(default_port)
+        if default_auth_type is not None:
+            prof.default_auth_type = default_auth_type
+        if default_identity_file is not None:
+            prof.default_identity_file = default_identity_file
+        if default_password_env_var is not None:
+            prof.default_password_env_var = default_password_env_var
+            if default_auth_type is None and prof.default_auth_type == "key" and not prof.default_identity_file:
+                prof.default_auth_type = "password_env"
+        if default_proxy_jump is not None:
+            prof.default_proxy_jump = default_proxy_jump
+        if extra_ssh_opts is not None:
+            prof.extra_ssh_opts = list(extra_ssh_opts)
+        if default_workdir is not None:
+            prof.default_workdir = default_workdir
+        if shared_fs_dir is not None:
+            prof.shared_fs_dir = shared_fs_dir
+        if default_setup_commands is not None:
+            prof.default_setup_commands = list(default_setup_commands)
+        if default_slurm_partition is not None:
+            prof.default_slurm_partition = default_slurm_partition
+        if default_slurm_account is not None:
+            prof.default_slurm_account = default_slurm_account
+        if default_slurm_qos is not None:
+            prof.default_slurm_qos = default_slurm_qos
+        if default_tags is not None:
+            prof.default_tags = list(default_tags)
+        if default_currency is not None:
+            prof.default_currency = default_currency.strip().upper()
+        if default_billing_mode is not None:
+            prof.default_billing_mode = default_billing_mode
+        if default_hourly_rate is not None:
+            prof.default_hourly_rate = float(default_hourly_rate)
+        if default_stopped_storage_hourly_rate is not None:
+            prof.default_stopped_storage_hourly_rate = float(default_stopped_storage_hourly_rate)
+        if provider_budget_limit is not None:
+            prof.provider_budget_limit = float(provider_budget_limit)
+        if default_idle_gpu_util_threshold is not None:
+            prof.default_idle_gpu_util_threshold = float(default_idle_gpu_util_threshold)
+        if default_idle_timeout_minutes is not None:
+            prof.default_idle_timeout_minutes = int(default_idle_timeout_minutes)
+        if default_auto_shutdown_on_idle is not None:
+            prof.default_auto_shutdown_on_idle = bool(default_auto_shutdown_on_idle)
+        if default_shutdown_command is not None:
+            prof.default_shutdown_command = default_shutdown_command
+        if description is not None:
+            prof.description = description
+
+        saved = ctx.providers.upsert_provider(prof)
+        updated_nodes = (
+            ctx.providers.propagate_to_nodes(saved.provider_id, ctx.registry)
+            if apply_to_existing_nodes
+            else []
+        )
+        return {
+            "ok": True,
+            "provider": saved.to_dict(),
+            "updated_nodes_count": len(updated_nodes),
+            "updated_node_ids": [n.node_id for n in updated_nodes],
+        }
+
+    @mcp.tool()
+    def octopus_provider_remove(provider_id: str) -> dict[str, Any]:
+        """Delete a custom ProviderProfile or reset a built-in ProviderProfile back to factory defaults."""
+        pid = provider_id.strip()
+        is_builtin = pid in BUILTIN_PROVIDERS
+        ok = ctx.providers.remove_provider(pid)
+        res: dict[str, Any] = {"ok": ok, "provider_id": pid, "reset_builtin": is_builtin}
+        if is_builtin:
+            res["provider"] = ctx.providers.get_provider(pid).to_dict()
+        return res
+
+    @mcp.tool()
+    def octopus_provider_apply(
+        provider_id: str,
+        overwrite_cost: bool = True,
+        overwrite_lifecycle: bool = True,
+        overwrite_connection: bool = False,
+        overwrite_workdir: bool = False,
+    ) -> dict[str, Any]:
+        """Batch-propagate a ProviderProfile's cost, lifecycle, connection, or workdir defaults to existing matching nodes."""
+        updated = ctx.providers.propagate_to_nodes(
+            provider_id=provider_id,
+            node_registry=ctx.registry,
+            overwrite_cost=overwrite_cost,
+            overwrite_lifecycle=overwrite_lifecycle,
+            overwrite_connection=overwrite_connection,
+            overwrite_workdir=overwrite_workdir,
+        )
+        return {
+            "ok": True,
+            "provider_id": provider_id,
+            "updated_count": len(updated),
+            "nodes": [n.to_dict() for n in updated],
+        }
+
+    @mcp.tool()
     def octopus_add_node(
         ssh_command: str = "",
         node_id: str | None = None,
         host: str = "",
-        user: str = "root",
+        user: str = "",
         port: int = 22,
-        auth_type: str = "key",
+        auth_type: str = "",
         identity_file: str | None = None,
         password_env_var: str | None = None,
         proxy_jump: str | None = None,
-        role: str = "direct",
+        role: str = "",
         provider: str = "",
         workdir: str = "",
         tags: list[str] | None = None,
-        hourly_rate: float = 0.0,
-        currency: str = "CNY",
-        billing_mode: str = "per_instance",
-        stopped_storage_hourly_rate: float = 0.0,
+        hourly_rate: float | None = None,
+        currency: str = "",
+        billing_mode: str = "",
+        stopped_storage_hourly_rate: float | None = None,
         budget_limit: float | None = None,
-        auto_shutdown_on_idle: bool = False,
-        idle_timeout_minutes: int = 15,
+        auto_shutdown_on_idle: bool | None = None,
+        idle_timeout_minutes: int | None = None,
         shutdown_command: str = "",
     ) -> dict[str, Any]:
-        """Register or update an SSH / AutoDL / RunPod / Vast.ai / Slurm compute node.
+        """Register or update an SSH / AutoDL / RunPod / Vast.ai / Slurm / custom-provider compute node.
 
         Pass either `ssh_command` (e.g. 'ssh -p 38122 root@connect.westb.seetacloud.com') or explicit `host`/`port`/`user`.
+        Omitted fields automatically inherit from the matched or specified `ProviderProfile`.
         Never pass plaintext passwords; store secrets in ~/.env and pass `password_env_var`.
         """
+        explicit_fields: set[str] = set()
+
         if ssh_command.strip():
+            explicit_fields |= inspect_ssh_command_explicit_fields(ssh_command)
             node = parse_ssh_command(
                 ssh_command,
                 node_id=node_id,
                 password_env_var=password_env_var,
-                role=role,
-                workdir=workdir or "~/workspace",
+                role=role.strip() or "direct",
+                workdir=workdir.strip() or "~/workspace",
             )
+            if user.strip():
+                node.user = user.strip()
+                explicit_fields.add("user")
+            if port != 22:
+                node.port = port
+                explicit_fields.add("port")
             if identity_file:
                 node.identity_file = identity_file
+                explicit_fields.update({"identity_file", "auth_type"})
             if proxy_jump:
                 node.proxy_jump = proxy_jump
+                explicit_fields.add("proxy_jump")
         else:
             if not host.strip():
                 raise ValueError("Provide either ssh_command or host.")
-            eff_auth = "password_env" if password_env_var else auth_type
             node = ComputeNode(
-                node_id=node_id or host.replace(".", "-"),
+                node_id=node_id or host.strip().replace(".", "-"),
                 host=host.strip(),
-                user=user,
-                port=port,
-                auth_type=eff_auth,
-                identity_file=identity_file,
-                password_env_var=password_env_var,
-                proxy_jump=proxy_jump,
-                role=role,
-                provider=provider or ("slurm" if role == "slurm_login" else "custom"),
-                workdir=workdir or "~/workspace",
             )
+            if user.strip():
+                node.user = user.strip()
+                explicit_fields.add("user")
+            if port != 22:
+                node.port = port
+                explicit_fields.add("port")
+            if identity_file:
+                node.identity_file = identity_file
+                explicit_fields.add("identity_file")
+            if proxy_jump:
+                node.proxy_jump = proxy_jump
+                explicit_fields.add("proxy_jump")
 
-        if provider:
-            node.provider = provider
-        if not workdir:
-            if node.provider == "autodl":
-                node.workdir = "/root/autodl-tmp"
-            elif node.provider in ("runpod", "vastai"):
-                node.workdir = "/workspace"
+        if password_env_var:
+            node.password_env_var = password_env_var
+            node.auth_type = "password_env"
+            explicit_fields.update({"password_env_var", "auth_type"})
+        elif auth_type.strip():
+            node.auth_type = auth_type.strip()
+            explicit_fields.add("auth_type")
+        elif identity_file:
+            node.auth_type = "key"
+            explicit_fields.add("auth_type")
+
+        if role.strip():
+            node.role = role.strip()
+            explicit_fields.add("role")
+        if workdir.strip():
+            node.workdir = workdir.strip()
+            explicit_fields.add("workdir")
         if tags is not None:
-            node.tags = tags
+            node.tags = list(tags)
+            explicit_fields.add("tags")
 
-        node.cost_policy = CostPolicy(
-            hourly_rate=hourly_rate,
-            currency=currency.upper(),
-            billing_mode=billing_mode,
-            stopped_storage_hourly_rate=stopped_storage_hourly_rate,
-            budget_limit=budget_limit,
-        )
-        node.lifecycle = LifecyclePolicy(
-            idle_timeout_minutes=idle_timeout_minutes,
-            auto_shutdown_on_idle=auto_shutdown_on_idle,
-            shutdown_command=shutdown_command
-            or ("shutdown -h now" if node.provider == "autodl" else "sudo -n shutdown -h now || shutdown -h now"),
-        )
+        node.cost_policy = CostPolicy(budget_limit=budget_limit)
+        if hourly_rate is not None:
+            node.cost_policy.hourly_rate = float(hourly_rate)
+            explicit_fields.add("hourly_rate")
+        if currency.strip():
+            node.cost_policy.currency = currency.strip().upper()
+            explicit_fields.add("currency")
+        if billing_mode.strip():
+            node.cost_policy.billing_mode = billing_mode.strip()
+            explicit_fields.add("billing_mode")
+        if stopped_storage_hourly_rate is not None:
+            node.cost_policy.stopped_storage_hourly_rate = float(stopped_storage_hourly_rate)
+            explicit_fields.add("stopped_storage_hourly_rate")
+
+        node.lifecycle = LifecyclePolicy()
+        if idle_timeout_minutes is not None:
+            node.lifecycle.idle_timeout_minutes = int(idle_timeout_minutes)
+            explicit_fields.add("idle_timeout_minutes")
+        if auto_shutdown_on_idle is not None:
+            node.lifecycle.auto_shutdown_on_idle = bool(auto_shutdown_on_idle)
+            explicit_fields.add("auto_shutdown_on_idle")
+        if shutdown_command.strip():
+            node.lifecycle.shutdown_command = shutdown_command.strip()
+            explicit_fields.add("shutdown_command")
+
+        req_provider = provider.strip()
+        if req_provider:
+            explicit_fields.add("provider")
+            target_pid = req_provider
+        else:
+            eff_role = node.role if "role" in explicit_fields else "direct"
+            target_pid = ctx.providers.match_provider_for_host(node.host, role=eff_role)
+
+        if ctx.providers.has_provider(target_pid):
+            ctx.providers.apply_provider_defaults(
+                node,
+                explicit_fields=explicit_fields,
+                provider_id=target_pid,
+            )
+        else:
+            node.provider = target_pid
+
         saved = ctx.registry.upsert_node(node)
         return {"ok": True, "node": saved.to_dict()}
 
@@ -289,9 +534,31 @@ def create_octopus_server(
         config_path: str = "~/.ssh/config",
         filter_aliases: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Batch-import concrete SSH hosts from ~/.ssh/config into the Octopus node registry."""
+        """Batch-import concrete SSH hosts from ~/.ssh/config into the Octopus node registry with provider matching."""
         imported = ctx.registry.import_from_ssh_config(config_path=config_path, filter_aliases=filter_aliases)
-        return {"ok": True, "imported_count": len(imported), "nodes": [n.to_dict() for n in imported]}
+        enriched: list[ComputeNode] = []
+        for node in imported:
+            explicit_fields: set[str] = {"auth_type", "password_env_var"}
+            if node.user != "root":
+                explicit_fields.add("user")
+            if node.port != 22:
+                explicit_fields.add("port")
+            if node.identity_file:
+                explicit_fields.add("identity_file")
+            if node.proxy_jump:
+                explicit_fields.add("proxy_jump")
+
+            matched_pid = ctx.providers.match_provider_for_host(node.host, role=node.role)
+            if ctx.providers.has_provider(matched_pid):
+                ctx.providers.apply_provider_defaults(
+                    node,
+                    explicit_fields=explicit_fields,
+                    provider_id=matched_pid,
+                )
+            node.auth_type = "ssh_config"
+            enriched.append(ctx.registry.upsert_node(node))
+
+        return {"ok": True, "imported_count": len(enriched), "nodes": [n.to_dict() for n in enriched]}
 
     @mcp.tool()
     def octopus_list_nodes(
@@ -754,20 +1021,26 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Generate an `#SBATCH` batch script and submit a GPU/CPU job to a Slurm login node."""
         node = ctx.registry.get_node(node_id)
+        prof = ctx.providers.get_provider(node.provider) if ctx.providers.has_provider(node.provider) else None
+        eff_partition = partition or (prof.default_slurm_partition if prof else "")
+        eff_account = account or (prof.default_slurm_account if prof else "")
+        eff_qos = qos or (prof.default_slurm_qos if prof else "")
+        eff_setup = list(setup_commands) if setup_commands else (list(prof.default_setup_commands) if prof else [])
+        eff_workdir = workdir or node.workdir or (prof.default_workdir if prof else "~/workspace")
         spec = SlurmJobSpec(
             job_name=job_name,
             command=command,
-            partition=partition,
+            partition=eff_partition,
             gpus=gpus,
             gpu_type=gpu_type,
             nodes=nodes,
             cpus_per_task=cpus_per_task,
             mem=mem,
             time_limit=time_limit,
-            workdir=workdir or node.workdir,
-            account=account,
-            qos=qos,
-            setup_commands=setup_commands or [],
+            workdir=eff_workdir,
+            account=eff_account,
+            qos=eff_qos,
+            setup_commands=eff_setup,
         )
         return await ctx.slurm.submit(node, ctx.runner, spec)
 
@@ -853,8 +1126,13 @@ def create_octopus_server(
         project: str | None = None,
         node_id: str | None = None,
     ) -> CallToolResult:
-        """Summarize GPU spend across currencies, projects, and nodes (splitting active compute vs. idle waste and budget alerts)."""
-        summary = ctx.ledger.summarize(nodes=ctx.registry.list_nodes(), project=project, node_id=node_id)
+        """Summarize GPU spend across currencies, projects, providers, and nodes (splitting active compute vs. idle waste and budget alerts)."""
+        summary = ctx.ledger.summarize(
+            nodes=ctx.registry.list_nodes(),
+            project=project,
+            node_id=node_id,
+            providers=ctx.providers.list_providers(),
+        )
         text = f"Octopus Cost Summary: {json.dumps(summary['totals_by_currency'], ensure_ascii=False)}"
         return _tool_result(text, ctx.build_dashboard_state({"cost": summary}))
 
@@ -891,27 +1169,151 @@ def create_octopus_server(
 
     @mcp.tool(meta=APP_ONLY_META)
     def octopus_app_import_ssh_config() -> CallToolResult:
-        ctx.registry.import_from_ssh_config()
+        octopus_import_ssh_config()
         return _tool_result("Imported SSH config", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_upsert_provider(
+        provider_id: str,
+        display_name: str,
+        category: str = "rental",
+        form_mode: str = "rental_password",
+        host_patterns: list[str] | None = None,
+        default_role: str = "direct",
+        default_user: str = "root",
+        default_port: int = 22,
+        default_auth_type: str = "key",
+        default_identity_file: str | None = None,
+        default_password_env_var: str | None = None,
+        default_proxy_jump: str | None = None,
+        default_workdir: str = "~/workspace",
+        shared_fs_dir: str | None = None,
+        default_slurm_partition: str = "",
+        default_slurm_account: str = "",
+        default_currency: str = "CNY",
+        default_billing_mode: str = "per_gpu",
+        default_hourly_rate: float = 0.0,
+        default_stopped_storage_hourly_rate: float = 0.0,
+        provider_budget_limit: float | None = None,
+        default_auto_shutdown_on_idle: bool = False,
+        default_idle_timeout_minutes: int = 15,
+        apply_to_existing_nodes: bool = False,
+    ) -> CallToolResult:
+        pid = provider_id.strip()
+        existing = ctx.providers.get_provider(pid) if ctx.providers.has_provider(pid) else None
+        eff_auth = (
+            "password_env"
+            if (default_password_env_var and default_auth_type == "key" and not default_identity_file)
+            else default_auth_type
+        )
+        prof = ProviderProfile(
+            provider_id=pid,
+            display_name=display_name.strip() or pid,
+            builtin=pid in BUILTIN_PROVIDERS,
+            category=category,
+            form_mode=form_mode,
+            host_patterns=list(host_patterns)
+            if host_patterns is not None
+            else (list(existing.host_patterns) if existing else []),
+            default_role=default_role,
+            default_user=default_user,
+            default_port=int(default_port),
+            default_auth_type=eff_auth,
+            default_identity_file=default_identity_file,
+            default_password_env_var=default_password_env_var,
+            default_proxy_jump=default_proxy_jump,
+            extra_ssh_opts=list(existing.extra_ssh_opts) if existing else [],
+            default_workdir=default_workdir,
+            shared_fs_dir=shared_fs_dir,
+            default_setup_commands=list(existing.default_setup_commands) if existing else [],
+            default_slurm_partition=default_slurm_partition,
+            default_slurm_account=default_slurm_account,
+            default_slurm_qos=existing.default_slurm_qos if existing else "",
+            default_tags=list(existing.default_tags) if existing else [],
+            default_currency=(default_currency or "CNY").strip().upper(),
+            default_billing_mode=default_billing_mode,
+            default_hourly_rate=float(default_hourly_rate),
+            default_stopped_storage_hourly_rate=float(default_stopped_storage_hourly_rate),
+            provider_budget_limit=provider_budget_limit,
+            default_idle_gpu_util_threshold=(
+                existing.default_idle_gpu_util_threshold if existing else 5.0
+            ),
+            default_idle_timeout_minutes=int(default_idle_timeout_minutes),
+            default_auto_shutdown_on_idle=bool(default_auto_shutdown_on_idle),
+            default_shutdown_command=(
+                existing.default_shutdown_command
+                if existing
+                else ("shutdown -h now" if pid == "autodl" else "sudo -n shutdown -h now || shutdown -h now")
+            ),
+            description=existing.description if existing else "",
+        )
+        saved = ctx.providers.upsert_provider(prof)
+        if apply_to_existing_nodes:
+            ctx.providers.propagate_to_nodes(saved.provider_id, ctx.registry)
+        return _tool_result(f"Saved provider {saved.display_name}", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_remove_provider(provider_id: str) -> CallToolResult:
+        ctx.providers.remove_provider(provider_id)
+        return _tool_result(f"Removed provider {provider_id}", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_apply_provider(
+        provider_id: str,
+        overwrite_cost: bool = True,
+        overwrite_lifecycle: bool = True,
+        overwrite_connection: bool = False,
+        overwrite_workdir: bool = False,
+    ) -> CallToolResult:
+        updated = ctx.providers.propagate_to_nodes(
+            provider_id=provider_id,
+            node_registry=ctx.registry,
+            overwrite_cost=overwrite_cost,
+            overwrite_lifecycle=overwrite_lifecycle,
+            overwrite_connection=overwrite_connection,
+            overwrite_workdir=overwrite_workdir,
+        )
+        return _tool_result(
+            f"Applied provider {provider_id} to {len(updated)} node(s)",
+            ctx.build_dashboard_state(),
+        )
+
+    @mcp.tool(meta=APP_ONLY_META)
     def octopus_app_add_node(
-        ssh_command: str,
+        provider: str = "",
+        ssh_command: str = "",
+        host: str = "",
+        port: int = 22,
+        user: str = "",
         node_id: str | None = None,
+        identity_file: str | None = None,
         password_env_var: str | None = None,
-        role: str = "direct",
-        hourly_rate: float = 0.0,
-        currency: str = "CNY",
-        billing_mode: str = "per_gpu",
+        proxy_jump: str | None = None,
+        role: str = "",
+        workdir: str = "",
+        hourly_rate: float | None = None,
+        currency: str = "",
+        billing_mode: str = "",
+        budget_limit: float | None = None,
+        auto_shutdown_on_idle: bool | None = None,
     ) -> CallToolResult:
         octopus_add_node(
             ssh_command=ssh_command,
             node_id=node_id,
+            host=host,
+            user=user,
+            port=port,
+            identity_file=identity_file,
             password_env_var=password_env_var,
+            proxy_jump=proxy_jump,
             role=role,
+            provider=provider,
+            workdir=workdir,
             hourly_rate=hourly_rate,
             currency=currency,
             billing_mode=billing_mode,
+            budget_limit=budget_limit,
+            auto_shutdown_on_idle=auto_shutdown_on_idle,
         )
         return _tool_result("Added node", ctx.build_dashboard_state())
 
