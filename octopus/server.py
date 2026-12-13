@@ -15,6 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
 from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer
+from octopus.colab import is_colab_cli_node, stop_colab_session
 from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
 from octopus.jobs import JobManager
 from octopus.models import (
@@ -660,6 +661,8 @@ def create_octopus_server(
                 timeout=30,
             )
             hook_output = {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        elif execute_remote_shutdown and is_colab_cli_node(node):
+            hook_output = stop_colab_session(node)
 
         return {
             "ok": True,
@@ -1082,7 +1085,17 @@ def create_octopus_server(
         stopped_storage_hourly_rate: float = 0.0,
     ) -> dict[str, Any]:
         """Estimate compute & storage cost before launching experiments, using market preset rates or a custom hourly rate."""
-        suggestion = suggest_gpu_rate(gpu_model, currency=currency, provider=provider)
+        if currency.strip().upper() in ("CNY", "USD"):
+            suggestion = suggest_gpu_rate(gpu_model, currency=currency, provider=provider)
+        else:
+            suggestion = {
+                "matched_model": None,
+                "hourly_rate_per_gpu": float(hourly_rate or 0.0),
+                "currency": currency.strip().upper(),
+                "provider": provider,
+                "vram_gb": None,
+                "catalog_entry": None,
+            }
         eff_rate = hourly_rate if hourly_rate is not None else float(suggestion["hourly_rate_per_gpu"])
         est = estimate_cost(
             hourly_rate=eff_rate,

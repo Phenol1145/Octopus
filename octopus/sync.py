@@ -91,7 +91,11 @@ def _build_ssh_base_argv(node: ComputeNode, control_dir: str | None = None) -> l
     if node.auth_type != "password_env":
         ssh_cmd.extend(["-o", "BatchMode=yes"])
     if control_dir:
-        ctl_path = os.path.join(os.path.expanduser(control_dir), "%C")
+        expanded_ctl = os.path.expanduser(control_dir)
+        if len(expanded_ctl) + 60 >= 100:
+            expanded_ctl = f"/tmp/oct-ctl-{os.getuid()}"
+            os.makedirs(expanded_ctl, mode=0o700, exist_ok=True)
+        ctl_path = os.path.join(expanded_ctl, "%C")
         ssh_cmd.extend(
             [
                 "-o",
@@ -289,6 +293,19 @@ async def sync_files(
         raise ValueError(f"direction must be 'push' or 'pull', got {direction!r}")
 
     active_excludes = list(DEFAULT_EXCLUDES) if excludes is None else list(excludes)
+    from octopus.colab import is_colab_cli_node, sync_colab_files
+
+    if is_colab_cli_node(node) and subprocess_runner is None:
+        return await sync_colab_files(
+            node=node,
+            local_path=local_path,
+            remote_path=remote_path,
+            direction=direction,
+            excludes=active_excludes,
+            dry_run=dry_run,
+            timeout=timeout,
+        )
+
     runner = _default_subprocess_runner if subprocess_runner is None else subprocess_runner
 
     sub_env = os.environ.copy()

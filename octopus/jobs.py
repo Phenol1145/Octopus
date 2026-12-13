@@ -269,6 +269,7 @@ class JobManager:
             auto_shutdown=auto_shutdown,
         )
         with self._lock:
+            self._load()
             self._jobs[job.job_id] = job
             self._save()
         return job
@@ -432,6 +433,7 @@ class JobManager:
         status: str | None = None,
     ) -> list[RemoteJob]:
         with self._lock:
+            self._load()
             jobs = list(self._jobs.values())
         if node_id is not None:
             jobs = [j for j in jobs if j.node_id == node_id]
@@ -441,6 +443,7 @@ class JobManager:
 
     def get_job(self, job_id: str) -> RemoteJob:
         with self._lock:
+            self._load()
             if job_id not in self._jobs:
                 raise KeyError(f"Unknown job_id: {job_id}")
             return self._jobs[job_id]

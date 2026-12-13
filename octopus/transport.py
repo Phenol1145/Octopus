@@ -18,6 +18,7 @@ import time
 from typing import Any
 import uuid
 
+from octopus.colab import is_colab_cli_node, run_colab_command
 from octopus.models import CommandResult, ComputeNode
 from octopus.ssh_parser import build_ssh_argv
 
@@ -174,7 +175,11 @@ class SSHTransport:
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.control_dir = self.data_dir / "ctl"
+        default_ctl = self.data_dir / "ctl"
+        if subprocess_runner is None and len(str(default_ctl)) + 60 >= 100:
+            self.control_dir = Path(f"/tmp/oct-ctl-{os.getuid()}")
+        else:
+            self.control_dir = default_ctl
         self.control_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.control_dir, 0o700)
@@ -195,6 +200,16 @@ class SSHTransport:
         env: dict[str, str] | None = None,
         stdin_data: str | None = None,
     ) -> CommandResult:
+        if is_colab_cli_node(node):
+            return await run_colab_command(
+                node,
+                command,
+                timeout=timeout,
+                env=env,
+                stdin_data=stdin_data,
+                subprocess_runner=self._subprocess_runner,
+            )
+
         remote_cmd = _prepend_remote_env(command, env)
         argv = build_ssh_argv(node, remote_cmd=remote_cmd, control_dir=str(self.control_dir))
         stdin_bytes = stdin_data.encode("utf-8") if stdin_data is not None else None

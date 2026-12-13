@@ -43,6 +43,8 @@ def _detect_provider(host: str, role: str = "direct") -> str:
         provider = "lambda"
     elif "featurize" in h:
         provider = "featurize"
+    elif ".colab.local" in h or h.startswith("colab-") or h.startswith("colab://"):
+        provider = "colab"
     else:
         provider = "custom"
 
