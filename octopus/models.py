@@ -1,0 +1,302 @@
+"""Shared domain dataclasses for Octopus SSH Cloud Compute, Slurm, Storage & Cost Accounting."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import time
+from typing import Any
+
+
+@dataclass
+class CostPolicy:
+    hourly_rate: float = 0.0
+    currency: str = "CNY"
+    billing_mode: str = "per_instance"  # "per_instance" | "per_gpu"
+    stopped_storage_hourly_rate: float = 0.0
+    gpu_count_override: int | None = None
+    budget_limit: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> CostPolicy:
+        if not data:
+            return cls()
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class LifecyclePolicy:
+    idle_gpu_util_threshold: float = 5.0
+    idle_timeout_minutes: int = 15
+    auto_shutdown_on_idle: bool = False
+    shutdown_command: str = "sudo -n shutdown -h now || shutdown -h now"
+    local_release_hook: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> LifecyclePolicy:
+        if not data:
+            return cls()
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class ComputeNode:
+    node_id: str
+    host: str
+    user: str = "root"
+    port: int = 22
+    auth_type: str = "key"  # "key" | "password_env" | "ssh_config"
+    identity_file: str | None = None
+    password_env_var: str | None = None
+    proxy_jump: str | None = None
+    ssh_config_alias: str | None = None
+    role: str = "direct"  # "direct" | "slurm_login"
+    provider: str = "custom"  # "autodl" | "runpod" | "vastai" | "lambda" | "slurm" | "custom"
+    workdir: str = "~/workspace"
+    tags: list[str] = field(default_factory=list)
+    cost_policy: CostPolicy = field(default_factory=CostPolicy)
+    lifecycle: LifecyclePolicy = field(default_factory=LifecyclePolicy)
+    extra_ssh_opts: list[str] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["cost_policy"] = self.cost_policy.to_dict()
+        d["lifecycle"] = self.lifecycle.to_dict()
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ComputeNode:
+        raw = dict(data)
+        cost = CostPolicy.from_dict(raw.pop("cost_policy", None))
+        lifecycle = LifecyclePolicy.from_dict(raw.pop("lifecycle", None))
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(cost_policy=cost, lifecycle=lifecycle, **valid)
+
+
+@dataclass
+class GpuProcess:
+    gpu_index: int
+    pid: int
+    process_name: str
+    used_memory_mib: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GpuProcess:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class GpuTelemetry:
+    index: int
+    name: str
+    uuid: str = ""
+    memory_used_mib: float = 0.0
+    memory_total_mib: float = 0.0
+    utilization_gpu_pct: float = 0.0
+    utilization_mem_pct: float = 0.0
+    temperature_c: float = 0.0
+    power_draw_w: float = 0.0
+    power_limit_w: float = 0.0
+
+    @property
+    def memory_free_mib(self) -> float:
+        return max(0.0, self.memory_total_mib - self.memory_used_mib)
+
+    def is_idle(self, util_threshold: float = 5.0, mem_threshold_mib: float = 512.0) -> bool:
+        return self.utilization_gpu_pct <= util_threshold and self.memory_used_mib <= mem_threshold_mib
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["memory_free_mib"] = self.memory_free_mib
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GpuTelemetry:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class NodeTelemetry:
+    node_id: str
+    reachable: bool
+    latency_ms: float = 0.0
+    gpus: list[GpuTelemetry] = field(default_factory=list)
+    processes: list[GpuProcess] = field(default_factory=list)
+    cpu_cores: int = 0
+    load_avg_1m: float = 0.0
+    ram_used_mib: float = 0.0
+    ram_total_mib: float = 0.0
+    disk_free_gib: float = 0.0
+    hostname: str = ""
+    error: str | None = None
+    probed_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["gpus"] = [g.to_dict() for g in self.gpus]
+        d["processes"] = [p.to_dict() for p in self.processes]
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NodeTelemetry:
+        raw = dict(data)
+        gpus = [GpuTelemetry.from_dict(g) for g in raw.pop("gpus", [])]
+        procs = [GpuProcess.from_dict(p) for p in raw.pop("processes", [])]
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(gpus=gpus, processes=procs, **valid)
+
+
+@dataclass
+class CommandResult:
+    node_id: str
+    command: str
+    exit_code: int
+    stdout: str
+    stderr: str
+    duration_sec: float
+    timed_out: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CommandResult:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class RemoteJob:
+    job_id: str
+    node_id: str
+    name: str
+    command: str
+    workdir: str = "~/workspace"
+    backend: str = "tmux"  # "tmux" | "nohup"
+    gpu_indices: list[int] = field(default_factory=list)
+    status: str = "running"  # "running" | "succeeded" | "failed" | "stopped" | "unknown"
+    pid: int | None = None
+    tmux_session: str | None = None
+    remote_dir: str = ""
+    exit_code: int | None = None
+    project: str = "default"
+    experiment: str = ""
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    auto_shutdown: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RemoteJob:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class BillingSession:
+    session_id: str
+    node_id: str
+    project: str = "default"
+    experiment: str = ""
+    job_id: str | None = None
+    currency: str = "CNY"
+    hourly_rate: float = 0.0
+    billing_mode: str = "per_instance"  # "per_instance" | "per_gpu"
+    gpu_count: int = 1
+    stopped_storage_hourly_rate: float = 0.0
+    state: str = "active"  # "active" | "stopped_storage" | "closed"
+    started_at: float = field(default_factory=time.time)
+    ended_at: float | None = None
+    idle_seconds: float = 0.0
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BillingSession:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class StorageProfile:
+    profile_id: str
+    kind: str  # "webdav" | "rclone"
+    endpoint_url: str = ""
+    username: str = ""
+    password_env_var: str | None = None
+    rclone_remote: str = ""
+    base_path: str = "/"
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StorageProfile:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class SlurmJobSpec:
+    job_name: str
+    command: str
+    partition: str = ""
+    gpus: int = 1
+    gpu_type: str = ""
+    nodes: int = 1
+    ntasks_per_node: int = 1
+    cpus_per_task: int = 8
+    mem: str = "32G"
+    time_limit: str = "24:00:00"
+    workdir: str = "~/workspace"
+    output_log: str = "slurm-%j.out"
+    account: str = ""
+    qos: str = ""
+    setup_commands: list[str] = field(default_factory=list)
+    extra_sbatch_directives: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SlurmJobSpec:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class SlurmJobStatus:
+    slurm_id: str
+    name: str
+    partition: str
+    state: str
+    elapsed: str
+    nodes: int = 1
+    nodelist: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SlurmJobStatus:
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)

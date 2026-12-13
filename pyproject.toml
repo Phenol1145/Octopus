@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "octopus-compute"
+version = "0.1.0"
+description = "Octopus: Multi-tentacle SSH Cloud Compute, GPU Telemetry, Slurm, WebDAV/Cloud-Drive & Cost Accounting Plugin for Antigravity"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+  {name = "Phenol1145"}
+]
+dependencies = [
+  "mcp>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["octopus*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
