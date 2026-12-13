@@ -1,0 +1,199 @@
+<div align="center">
+
+<img src="assets/logo.png" alt="Octopus Logo" width="136" />
+
+# Octopus
+
+**Multi-Tentacle SSH Cloud Compute, GPU Telemetry, Slurm, Cloud-Drive & Cost Accounting Plugin for Antigravity**
+
+[![version](https://img.shields.io/badge/version-0.1.0-0ea5e9)](pyproject.toml)
+[![tests](https://img.shields.io/badge/tests-107%20passed-10b981)](tests/)
+[![python](https://img.shields.io/badge/python-3.11%2B-3b82f6)](pyproject.toml)
+[![mcp-app](https://img.shields.io/badge/MCP%20App-SEP--1865-8b5cf6)](ui/)
+[![chrome-mv3](https://img.shields.io/badge/Browser%20Companion-Manifest%20V3-f59e0b)](browser-extension/)
+[![license](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
+
+[Quick Start](#-quick-start) · [What Octopus Can Do](#what-octopus-can-do) · [Browser Companion](#browser-companion-extension) · [Architecture](#architecture) · [Documentation](#documentation) · [License](#license)
+
+</div>
+
+---
+
+## What is Octopus?
+
+**Octopus** (`octopus`) turns Google Antigravity into a multi-cluster cloud GPU orchestrator with built-in **real-time cost accounting**, **zero-leakage credential safety**, **direct WebDAV / cloud-drive staging**, and a **Chrome / Edge Manifest V3 Browser Companion** that auto-detects SSH & pricing info directly inside cloud GPU consoles (AutoDL, RunPod, Vast.ai, Featurize, Matpool, Lambda).
+
+| Capability | Raw Terminal / Naive Agent | Octopus (`octopus`) |
+| :--- | :--- | :--- |
+| **Console Onboarding** | Copy SSH string, copy password, switch apps, configure manually | **In-page `"🐙 导入 Octopus"` button + Shadow-DOM drawer** syncs directly via `127.0.0.1` |
+| **Password & Token Safety** | Risk of plaintext passwords in chat context, `nodes.json`, or `sshpass -p` (`ps aux`) | **Zero context leakage**: secrets live only in `~/.env` (`0600`), injected via `0700` `SSH_ASKPASS` / `stdin` |
+| **Long Training Jobs** | Foreground SSH dies on disconnect or bare `nohup` loses exit codes | **Resilient `tmux` + `nohup` wrapper** (`~/.octopus/jobs/<id>/`) with `CUDA_VISIBLE_DEVICES` & exit-code tracking |
+| **Multi-Node Ablations** | Serial `for` loop across nodes | **`asyncio` bounded parallel fan-out** (`octopus_launch_parallel_jobs` / `octopus_exec_parallel`) |
+| **20 GB+ Dataset Staging** | Slow `N ×` residential laptop `scp` uploads | **Direct Cloud-to-Node** zero-dependency WebDAV (`PROPFIND`/`PUT`/`GET`) & `rclone` (`网盘`) transfers |
+| **Cost & Idle GPU Burn** | Forgotten instances burn balance overnight | **CNY/USD Cost Ledger** splitting active vs. idle GPU waste, budget alerts & post-job `auto_shutdown` hooks |
+
+```text
+  ┌───────────────────────────────────────────────────────────┐
+  │   Cloud Console Webpages (AutoDL / RunPod / Vast.ai ...)  │
+  │   [Browser Extension MV3] ──► Shadow-DOM In-Page Drawer   │
+  └──────────────────────────────┬────────────────────────────┘
+                                 │ X-Octopus-Token (127.0.0.1:27182)
+                                 ▼
+  ┌───────────────────────────────────────────────────────────┐
+  │            Antigravity IDE  ×  Octopus Plugin             │
+  │  • Side-Pane MCP App UI (ui://octopus/dashboard.html)     │
+  │  • FastMCP Server (25+ tools) + BridgeServer + CostLedger │
+  │  • Skills (octopus-compute / octopus-credentials) + Rules │
+  └───┬──────────────┬──────────────┬──────────────┬──────────┘
+      │              │              │              │
+      ▼              ▼              ▼              ▼
+ [Direct SSH]  [GPU Rentals]  [Slurm Login]  [WebDAV / 网盘]
+ ~/.ssh/config AutoDL/RunPod  sinfo/sbatch   Jianguoyun/AList
+ ProxyJump/Mux Vast.ai/Lambda squeue/sacct   rclone/S3/OSS
+```
+
+---
+
+## ✨ Quick Start
+
+### 1. Install the Antigravity Plugin (30 seconds)
+
+```bash
+git clone https://github.com/Phenol1145/Octopus.git
+cd Octopus
+./scripts/install.sh
+```
+
+`install.sh` links Octopus into `~/.gemini/config/plugins/octopus`. Antigravity discovers it automatically — open the **Octopus Compute** panel from the Side Pane `+` menu or invoke `octopus_dashboard` in chat.
+
+### 2. Install & Pair the Browser Companion (Chrome / Edge / Arc / Brave)
+
+1. Open `chrome://extensions`, toggle **Developer mode**, click **Load unpacked**, and select [`browser-extension/`](browser-extension/).
+2. Copy your local pairing token from the **Octopus Compute** side-pane (`Slurm / 网盘 / 隧道` -> `显示配对码`) or run:
+   ```bash
+   ./bin/octopus-mcp --print-bridge-token
+   ```
+3. Visit your **AutoDL / RunPod / Vast.ai / Featurize** instance console — Octopus automatically highlights detected SSH instances with **`🐙 导入 Octopus`**. Click it to set password, hourly price, budget cap, and start billing **without leaving the webpage**.
+
+---
+
+## What Octopus Can Do
+
+| Domain | MCP Tools | Highlights |
+| :--- | :--- | :--- |
+| **Interactive Side-Pane UI** | `octopus_dashboard` | Live GPU VRAM/utilization bars, active/stopped jobs, log viewer, CNY/USD burn rate, cost calculator & CSV export (`aux_pane` & `global`) |
+| **Node Pool & SSH Config** | `octopus_add_node`, `octopus_import_ssh_config`, `octopus_list_nodes`, `octopus_remove_node`, `octopus_bridge_info` | Parses rental SSH strings, `~/.ssh/config`, `ProxyJump`, `ControlMaster` multiplexing, auto-sets `/root/autodl-tmp` on AutoDL |
+| **GPU Probe & Lifecycle** | `octopus_probe_gpus`, `octopus_shutdown_node` | Single-roundtrip `nvidia-smi` + CPU/RAM/disk probe, automatic idle GPU picker (`pick_idle_gpus`), idle-burn alerts & shutdown hooks |
+| **Parallel Exec & Tunnels** | `octopus_exec`, `octopus_exec_parallel`, `octopus_tunnel` | Broadcast or per-node command fan-out; detached local port forwarding (`localhost:6006 -> remote:6006`) for TensorBoard/Jupyter |
+| **Detached Background Jobs** | `octopus_launch_job`, `octopus_launch_parallel_jobs`, `octopus_job_status`, `octopus_job_logs`, `octopus_stop_job` | `tmux` primary + `nohup` container fallback, `CUDA_VISIBLE_DEVICES` binding, exit-code capture, optional post-run `auto_shutdown` |
+| **Slurm Cluster Scheduling** | `octopus_slurm_partitions`, `octopus_slurm_submit`, `octopus_slurm_queue`, `octopus_slurm_cancel`, `octopus_slurm_accounting` | Generates `#SBATCH` scripts (`--gres=gpu:...`), parses `sinfo`, `sbatch`, `squeue`, `scancel`, and `sacct` `AllocTRES` GPU allocations |
+| **Rsync & WebDAV / 网盘** | `octopus_sync`, `octopus_storage_add`, `octopus_storage_list`, `octopus_webdav_list`, `octopus_webdav_transfer`, `octopus_rclone_transfer` | Incremental `rsync` (with `tar`-over-`ssh` fallback); zero-dependency remote WebDAV streaming & `rclone` cloud-drive transfers |
+| **Cost Accounting Ledger** | `octopus_cost_estimate`, `octopus_cost_start`, `octopus_cost_stop`, `octopus_cost_summary`, `octopus_cost_export` | Reference rates for `RTX 4090`, `A100`, `H100`, `H20`, `L40S`, etc.; tracks active vs. idle cost, stopped-storage fees, budget alerts & CSV/JSON export |
+
+---
+
+## Browser Companion Extension
+
+Located in [`browser-extension/`](browser-extension/), the Manifest V3 companion eliminates context-switching between cloud consoles and Antigravity:
+
+- **Automatic DOM Sniffing**: Recognizes SSH commands, GPU models/counts (`RTX 4090 * 1`, `2 * A800-80GB`), and hourly prices (`￥2.48/时`, `$2.89/hr`) on AutoDL, RunPod, Vast.ai, Featurize, Matpool, and Lambda (plus on-demand active-tab scanning on any webpage from the popup).
+- **Shadow-DOM In-Page Drawer**: Isolated styles (`attachShadow`) let you configure `node_id`, password, `/root/autodl-tmp` workdir, budget cap, idle auto-shutdown, and billing session start/stop right inside the provider tab.
+- **MV3 Service-Worker Loopback Security**: All requests route through `background.js` -> `http://127.0.0.1:27182` authenticated via constant-time `X-Octopus-Token` verification. Passwords go straight to local `~/.env` (`0600`) and never enter `nodes.json` or LLM prompts.
+
+---
+
+## Architecture
+
+```text
+Octopus/
+├── plugin.json                  # Antigravity plugin manifest
+├── mcp_config.json              # Launches bin/octopus-mcp with ${PLUGIN_DATA}
+├── bin/octopus-mcp              # FastMCP stdio launcher
+├── assets/logo.png              # 512x512 transparent plugin icon
+├── octopus/                     # Python 3.11+ core engine
+│   ├── models.py                # Shared dataclasses & JSON serialization
+│   ├── ssh_parser.py            # Rental SSH string & ~/.ssh/config parser
+│   ├── registry.py              # Atomic nodes.json registry
+│   ├── transport.py             # Async SSH runner, 0700 SSH_ASKPASS, parallel fan-out & tunnels
+│   ├── telemetry.py             # nvidia-smi probe parser, idle GPU picker & lifecycle evaluator
+│   ├── cost.py                  # GPU price catalog, CNY/USD CostLedger, active/idle split & CSV export
+│   ├── jobs.py                  # Detached tmux/nohup job manager & parallel ablation launcher
+│   ├── slurm.py                 # #SBATCH generator & sinfo/sbatch/squeue/scancel/sacct client
+│   ├── sync.py                  # Incremental rsync with tar-over-SSH fallback
+│   ├── storage.py               # Zero-dependency stdin-auth WebDAV worker & rclone cloud-drive bridge
+│   ├── bridge.py                # 127.0.0.1:27182 X-Octopus-Token HTTP bridge for Browser Companion
+│   └── server.py                # FastMCP server + MCP App ui://octopus/dashboard.html resource
+├── ui/                          # @modelcontextprotocol/ext-apps TypeScript Side-Pane UI
+│   ├── src/app.ts               # Interactive fleet, jobs, cost calculator & storage views
+│   └── dist/dashboard.html      # Self-contained single-file bundle
+├── browser-extension/           # Chrome / Edge / Arc Manifest V3 extension
+│   ├── manifest.json
+│   ├── popup.html
+│   └── src/                     # detector.mjs, background.js, content_entry.mjs -> content.js, popup.js
+├── skills/                      # Disciplined agent workflows
+│   ├── octopus-compute/SKILL.md
+│   └── octopus-credentials/SKILL.md
+├── rules/AGENTS.md              # Always-on security, parallelism & cost-hygiene guardrails
+└── tests/                       # 98 Python pytest tests (+ 9 Node tests in browser-extension/tests/)
+```
+
+---
+
+## Design Philosophy
+
+| Principle | Engineering Implementation |
+| :--- | :--- |
+| **1. Zero Secret Leakage** | Secrets never touch `nodes.json`, `storage.json`, `ps aux` CLI arguments, or LLM context; OpenSSH uses ephemeral `0700` `SSH_ASKPASS` helpers and remote WebDAV reads JSON credentials from encrypted `stdin`. |
+| **2. Multi-Instance Parallelism First** | Fleet telemetry probes, shell commands, and multi-node ablation runs execute concurrently with bounded `asyncio.Semaphore` fan-out. |
+| **3. Container-Resilient Fallbacks** | Minimal Docker GPU containers often lack `tmux` or `rsync`; Octopus transparently falls back to `nohup` + PID/exit-code wrappers and `tar -czf -` over SSH. |
+| **4. Cloud-to-Node Data Gravity** | Multi-GB datasets and checkpoints stream directly between remote GPU nodes and WebDAV / `rclone` cloud drives rather than hairpinning through laptop Wi-Fi. |
+| **5. Cost Accountability by Default** | Active compute spend and idle GPU waste are tracked separately per node and per project, paired with budget alerts and immediate post-job shutdown hooks. |
+
+---
+
+## Development
+
+```bash
+# Run full Python TDD test suite (98 tests)
+python3 -m pytest -v
+
+# Run Browser Companion detector & payload test suite (9 tests)
+node --test browser-extension/tests/detector.test.mjs
+
+# Rebuild single-file MCP App UI (ui/dist/dashboard.html)
+cd ui && npm install && npm run build && cd ..
+
+# Rebuild Browser Companion content script bundle
+node browser-extension/build.mjs
+```
+
+---
+
+## Documentation
+
+| Document | Description |
+| :--- | :--- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Domain specification, security model, and module boundaries |
+| [docs/plans/2026-12-13-octopus-plugin.md](docs/plans/2026-12-13-octopus-plugin.md) | Step-by-step TDD implementation plan |
+| [skills/octopus-compute/SKILL.md](skills/octopus-compute/SKILL.md) | Agent orchestration workflow for SSH, Slurm, WebDAV & cost hygiene |
+| [skills/octopus-credentials/SKILL.md](skills/octopus-credentials/SKILL.md) | Safe `~/.env` credential verification & enrollment protocol |
+
+---
+
+## Roadmap
+
+- ✅ Multi-node OpenSSH / AutoDL / RunPod / Vast.ai registry & `ControlMaster` transport
+- ✅ Live `nvidia-smi` GPU telemetry, idle GPU selection & idle-burn lifecycle hooks
+- ✅ Detached `tmux` / `nohup` job manager & parallel multi-node ablation launcher
+- ✅ University Slurm (`sinfo` / `sbatch` / `squeue` / `scancel` / `sacct`) integration
+- ✅ Zero-dependency remote WebDAV & `rclone` cloud-drive (`网盘`) direct transfer
+- ✅ Multi-currency (`CNY` / `USD`) Cost Accounting Ledger & interactive Side-Pane MCP App
+- ✅ Chrome / Edge Manifest V3 Browser Companion with in-page Shadow-DOM configuration drawer
+- 🚧 Cloud provider native billing API reconciliation (RunPod GraphQL / Vast.ai REST / AutoDL API)
+- 🚧 Automatic spot-instance preemption checkpoint recovery across heterogeneous providers
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

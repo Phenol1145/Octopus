@@ -1,0 +1,1006 @@
+"""FastMCP stdio server & MCP App UI backend for Octopus Cloud Compute."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
+
+from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer
+from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
+from octopus.jobs import JobManager
+from octopus.models import (
+    ComputeNode,
+    CostPolicy,
+    LifecyclePolicy,
+    NodeTelemetry,
+    SlurmJobSpec,
+    StorageProfile,
+)
+from octopus.registry import NodeRegistry
+from octopus.slurm import SlurmClient
+from octopus.ssh_parser import parse_ssh_command
+from octopus.storage import CloudStorageBridge, StorageRegistry
+from octopus.sync import sync_files
+from octopus.telemetry import evaluate_idle_lifecycle, pick_idle_gpus, probe_fleet, probe_node
+from octopus.transport import SSHTransport
+
+APP_URI = "ui://octopus/dashboard.html"
+
+INLINE_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
+PANE_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Octopus Compute"},
+            {"type": "global", "title": "Octopus Compute"},
+        ]
+    },
+}
+APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+
+
+class OctopusContext:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        env_path: str | Path = "~/.env",
+        runner: Any = None,
+        bridge_port: int = DEFAULT_BRIDGE_PORT,
+        start_bridge: bool = True,
+    ) -> None:
+        self.data_dir = Path(data_dir).expanduser()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.env_path = Path(env_path).expanduser()
+        self.registry = NodeRegistry(self.data_dir)
+        self.runner = runner or SSHTransport(self.data_dir, env_path=self.env_path)
+        self.ledger = CostLedger(self.data_dir)
+        self.jobs = JobManager(self.data_dir)
+        self.slurm = SlurmClient()
+        self.storage_registry = StorageRegistry(self.data_dir)
+        self.storage = CloudStorageBridge(self.storage_registry, env_path=self.env_path)
+        self.bridge = BridgeServer(
+            data_dir=self.data_dir,
+            registry=self.registry,
+            ledger=self.ledger,
+            env_path=self.env_path,
+            port=bridge_port,
+        )
+        if start_bridge:
+            self.bridge.start_in_thread()
+
+        self.latest_telemetry: dict[str, NodeTelemetry] = {}
+        self.idle_since_map: dict[str, float | None] = {}
+        self.last_probe_ts: dict[str, float] = {}
+        self.latest_slurm_jobs: list[dict[str, Any]] = []
+
+    def record_probe_and_lifecycle(self, node: ComputeNode, tel: NodeTelemetry) -> dict[str, Any]:
+        now = time.time()
+        prev_ts = self.last_probe_ts.get(node.node_id)
+        self.latest_telemetry[node.node_id] = tel
+        self.last_probe_ts[node.node_id] = now
+
+        eval_res = evaluate_idle_lifecycle(
+            node,
+            tel,
+            idle_since_ts=self.idle_since_map.get(node.node_id),
+            now_ts=now,
+        )
+        self.idle_since_map[node.node_id] = eval_res.get("idle_since")
+
+        if prev_ts is not None and tel.reachable:
+            elapsed = max(0.0, min(1800.0, now - prev_ts))
+            self.ledger.record_telemetry_sample(node.node_id, bool(eval_res["is_idle"]), elapsed)
+        return eval_res
+
+    def build_dashboard_state(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        nodes = self.registry.list_nodes()
+        idle_alerts = []
+        for n in nodes:
+            tel = self.latest_telemetry.get(n.node_id)
+            if tel is not None:
+                idle_alerts.append(
+                    evaluate_idle_lifecycle(n, tel, idle_since_ts=self.idle_since_map.get(n.node_id))
+                )
+        payload: dict[str, Any] = {
+            "nodes": [n.to_dict() for n in nodes],
+            "telemetry": {k: v.to_dict() for k, v in self.latest_telemetry.items()},
+            "jobs": [j.to_dict() for j in self.jobs.list_jobs()],
+            "cost": self.ledger.summarize(nodes=nodes),
+            "catalog": GPU_PRICE_CATALOG,
+            "storage_profiles": [p.to_dict() for p in self.storage_registry.list_profiles()],
+            "tunnels": self.runner.list_tunnels() if hasattr(self.runner, "list_tunnels") else [],
+            "slurm_jobs": self.latest_slurm_jobs,
+            "idle_alerts": idle_alerts,
+            "bridge": self.bridge.info(),
+        }
+        if extra:
+            payload.update(extra)
+        return payload
+
+
+def _tool_result(summary_text: str, structured: dict[str, Any]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary_text)],
+        structuredContent=structured,
+    )
+
+
+def _load_dashboard_html() -> str:
+    env_override = os.environ.get("OCTOPUS_APP_HTML")
+    if env_override and Path(env_override).exists():
+        return Path(env_override).read_text(encoding="utf-8")
+    dist_path = Path(__file__).resolve().parent.parent / "ui" / "dist" / "dashboard.html"
+    if dist_path.exists():
+        return dist_path.read_text(encoding="utf-8")
+    return "<!DOCTYPE html><html><body><h3>Octopus UI bundle missing. Run npm run build in ui/.</h3></body></html>"
+
+
+def create_octopus_server(
+    data_dir: str | Path | None = None,
+    env_path: str | Path = "~/.env",
+    runner: Any = None,
+    bridge_port: int | None = None,
+    start_bridge: bool = True,
+) -> tuple[FastMCP, OctopusContext]:
+    resolved_data = Path(data_dir or os.environ.get("OCTOPUS_DATA_DIR") or "~/.gemini/octopus_data").expanduser()
+    resolved_port = bridge_port if bridge_port is not None else int(os.environ.get("OCTOPUS_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+
+    ctx = OctopusContext(
+        data_dir=resolved_data,
+        env_path=env_path,
+        runner=runner,
+        bridge_port=resolved_port,
+        start_bridge=start_bridge,
+    )
+
+    mcp = FastMCP(
+        "octopus",
+        instructions=(
+            "Octopus orchestrates remote SSH GPU servers, AutoDL/RunPod/Vast.ai containers, "
+            "university Slurm clusters, WebDAV/rclone cloud-drive data staging, detached jobs, "
+            "and real-time GPU cost accounting. Never place raw secrets in arguments; use password_env_var."
+        ),
+    )
+
+    @mcp.resource(
+        APP_URI,
+        name="Octopus Cloud Compute Dashboard",
+        mime_type="text/html;profile=mcp-app",
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def octopus_dashboard_html() -> str:
+        return _load_dashboard_html()
+
+    # ------------------------------------------------------------------
+    # 1. Dashboard & Node Registry Tools
+    # ------------------------------------------------------------------
+    @mcp.tool(name="octopus_dashboard", title="Octopus Compute", meta=PANE_META)
+    async def octopus_dashboard(probe: bool = False) -> CallToolResult:
+        """Open or refresh the Octopus Cloud Compute & Cost Accounting dashboard in the side pane."""
+        nodes = ctx.registry.list_nodes()
+        if probe and nodes:
+            tels = await probe_fleet(nodes, ctx.runner)
+            for n, t in zip(nodes, tels):
+                ctx.record_probe_and_lifecycle(n, t)
+        state = ctx.build_dashboard_state()
+        msg = (
+            f"Octopus Dashboard: {len(nodes)} nodes registered, "
+            f"{len(state['jobs'])} jobs tracked, "
+            f"{state['cost'].get('active_session_count', 0)} active billing session(s)."
+        )
+        return _tool_result(msg, state)
+
+    @mcp.tool()
+    def octopus_add_node(
+        ssh_command: str = "",
+        node_id: str | None = None,
+        host: str = "",
+        user: str = "root",
+        port: int = 22,
+        auth_type: str = "key",
+        identity_file: str | None = None,
+        password_env_var: str | None = None,
+        proxy_jump: str | None = None,
+        role: str = "direct",
+        provider: str = "",
+        workdir: str = "",
+        tags: list[str] | None = None,
+        hourly_rate: float = 0.0,
+        currency: str = "CNY",
+        billing_mode: str = "per_instance",
+        stopped_storage_hourly_rate: float = 0.0,
+        budget_limit: float | None = None,
+        auto_shutdown_on_idle: bool = False,
+        idle_timeout_minutes: int = 15,
+        shutdown_command: str = "",
+    ) -> dict[str, Any]:
+        """Register or update an SSH / AutoDL / RunPod / Vast.ai / Slurm compute node.
+
+        Pass either `ssh_command` (e.g. 'ssh -p 38122 root@connect.westb.seetacloud.com') or explicit `host`/`port`/`user`.
+        Never pass plaintext passwords; store secrets in ~/.env and pass `password_env_var`.
+        """
+        if ssh_command.strip():
+            node = parse_ssh_command(
+                ssh_command,
+                node_id=node_id,
+                password_env_var=password_env_var,
+                role=role,
+                workdir=workdir or "~/workspace",
+            )
+            if identity_file:
+                node.identity_file = identity_file
+            if proxy_jump:
+                node.proxy_jump = proxy_jump
+        else:
+            if not host.strip():
+                raise ValueError("Provide either ssh_command or host.")
+            eff_auth = "password_env" if password_env_var else auth_type
+            node = ComputeNode(
+                node_id=node_id or host.replace(".", "-"),
+                host=host.strip(),
+                user=user,
+                port=port,
+                auth_type=eff_auth,
+                identity_file=identity_file,
+                password_env_var=password_env_var,
+                proxy_jump=proxy_jump,
+                role=role,
+                provider=provider or ("slurm" if role == "slurm_login" else "custom"),
+                workdir=workdir or "~/workspace",
+            )
+
+        if provider:
+            node.provider = provider
+        if not workdir:
+            if node.provider == "autodl":
+                node.workdir = "/root/autodl-tmp"
+            elif node.provider in ("runpod", "vastai"):
+                node.workdir = "/workspace"
+        if tags is not None:
+            node.tags = tags
+
+        node.cost_policy = CostPolicy(
+            hourly_rate=hourly_rate,
+            currency=currency.upper(),
+            billing_mode=billing_mode,
+            stopped_storage_hourly_rate=stopped_storage_hourly_rate,
+            budget_limit=budget_limit,
+        )
+        node.lifecycle = LifecyclePolicy(
+            idle_timeout_minutes=idle_timeout_minutes,
+            auto_shutdown_on_idle=auto_shutdown_on_idle,
+            shutdown_command=shutdown_command
+            or ("shutdown -h now" if node.provider == "autodl" else "sudo -n shutdown -h now || shutdown -h now"),
+        )
+        saved = ctx.registry.upsert_node(node)
+        return {"ok": True, "node": saved.to_dict()}
+
+    @mcp.tool()
+    def octopus_import_ssh_config(
+        config_path: str = "~/.ssh/config",
+        filter_aliases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Batch-import concrete SSH hosts from ~/.ssh/config into the Octopus node registry."""
+        imported = ctx.registry.import_from_ssh_config(config_path=config_path, filter_aliases=filter_aliases)
+        return {"ok": True, "imported_count": len(imported), "nodes": [n.to_dict() for n in imported]}
+
+    @mcp.tool()
+    def octopus_list_nodes(
+        tag: str | None = None,
+        role: str | None = None,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """List registered Octopus compute nodes with optional tag, role, or provider filter."""
+        nodes = ctx.registry.list_nodes(tag=tag, role=role, provider=provider)
+        return {
+            "count": len(nodes),
+            "nodes": [n.to_dict() for n in nodes],
+            "bridge_url": ctx.bridge.url,
+        }
+
+    @mcp.tool()
+    def octopus_remove_node(node_id: str) -> dict[str, Any]:
+        """Remove a compute node from the Octopus registry."""
+        removed = ctx.registry.remove_node(node_id)
+        return {"ok": removed, "node_id": node_id}
+
+    @mcp.tool()
+    def octopus_bridge_info() -> dict[str, Any]:
+        """Return local 127.0.0.1 HTTP bridge URL, port, and token file path for pairing the Octopus Browser Extension."""
+        tok_path = str(ctx.data_dir / "bridge_token")
+        return {
+            "url": ctx.bridge.url,
+            "port": ctx.bridge.port,
+            "running": ctx.bridge.running or ctx.bridge.running_externally,
+            "token_file": tok_path,
+            "instructions": (
+                f"Open Chrome/Edge -> Load Unpacked `browser-extension/` -> "
+                f"Copy the pairing token from `{tok_path}` or the Octopus Side-Pane UI."
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # 2. GPU Telemetry & Lifecycle Protection
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    async def octopus_probe_gpus(
+        node_id: str | None = None,
+        need_gpus: int = 1,
+        min_free_mib: float = 4096.0,
+    ) -> dict[str, Any]:
+        """Probe NVIDIA GPUs (`nvidia-smi`), VRAM, utilization, CPU/RAM/disk, and idle-burn status across one node or the entire fleet."""
+        if node_id:
+            nodes = [ctx.registry.get_node(node_id)]
+        else:
+            nodes = ctx.registry.list_nodes()
+
+        if not nodes:
+            return {"nodes_probed": 0, "results": []}
+
+        tels = await probe_fleet(nodes, ctx.runner)
+        results = []
+        for n, tel in zip(nodes, tels):
+            lifecycle_eval = ctx.record_probe_and_lifecycle(n, tel)
+            idle_picks = pick_idle_gpus(tel, count=need_gpus, min_free_mib=min_free_mib) if tel.reachable else []
+            results.append(
+                {
+                    "node_id": n.node_id,
+                    "provider": n.provider,
+                    "telemetry": tel.to_dict(),
+                    "recommended_idle_gpus": idle_picks,
+                    "lifecycle": lifecycle_eval,
+                }
+            )
+        return {"nodes_probed": len(results), "results": results}
+
+    @mcp.tool()
+    async def octopus_shutdown_node(
+        node_id: str,
+        keep_storage_billing: bool = False,
+        execute_remote_shutdown: bool = True,
+    ) -> dict[str, Any]:
+        """Stop active compute billing and execute the node's shutdown/release hook to prevent idle GPU charges."""
+        node = ctx.registry.get_node(node_id)
+        closed_or_switched = []
+        if keep_storage_billing and node.cost_policy.stopped_storage_hourly_rate > 0:
+            for s in ctx.ledger.list_sessions(active_only=True):
+                if s.node_id == node_id and s.state == "active":
+                    closed_or_switched.append(ctx.ledger.switch_to_stopped_storage(s.session_id).to_dict())
+        else:
+            closed_or_switched = [s.to_dict() for s in ctx.ledger.stop_session(node_id=node_id)]
+
+        remote_res = None
+        if execute_remote_shutdown and node.lifecycle.shutdown_command:
+            res = await ctx.runner.run(node, node.lifecycle.shutdown_command, timeout=15.0)
+            remote_res = res.to_dict()
+
+        hook_output = None
+        if node.lifecycle.local_release_hook:
+            proc = subprocess.run(
+                node.lifecycle.local_release_hook,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            hook_output = {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "billing_updates": closed_or_switched,
+            "remote_shutdown": remote_res,
+            "local_release_hook": hook_output,
+        }
+
+    # ------------------------------------------------------------------
+    # 3. Remote Execution, Multi-Node Parallelism & Tunnels
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    async def octopus_exec(
+        node_id: str,
+        command: str,
+        workdir: str | None = None,
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a short-lived shell command (< 2 min) on a remote SSH node. For training jobs, use octopus_launch_job."""
+        node = ctx.registry.get_node(node_id)
+        target_dir = workdir or node.workdir
+        full_cmd = command
+        if target_dir:
+            expanded = f"$HOME/{target_dir[2:]}" if target_dir.startswith("~/") else target_dir
+            full_cmd = f'mkdir -p "{expanded}" && cd "{expanded}" && {command}'
+        res = await ctx.runner.run(node, full_cmd, timeout=timeout, env=env)
+        return res.to_dict()
+
+    @mcp.tool()
+    async def octopus_exec_parallel(
+        command: str = "",
+        per_node_commands: dict[str, str] | None = None,
+        node_ids: list[str] | None = None,
+        timeout: float = 60.0,
+        max_concurrency: int = 8,
+    ) -> dict[str, Any]:
+        """Run a broadcast command or per-node command map concurrently across multiple SSH nodes."""
+        if per_node_commands:
+            nodes = [ctx.registry.get_node(nid) for nid in per_node_commands]
+            cmd_arg: str | dict[str, str] = per_node_commands
+        else:
+            if not command.strip():
+                raise ValueError("Provide either command or per_node_commands.")
+            nodes = [ctx.registry.get_node(nid) for nid in node_ids] if node_ids else ctx.registry.list_nodes(role="direct")
+            cmd_arg = command
+
+        results = await ctx.runner.run_parallel(nodes, cmd_arg, timeout=timeout, max_concurrency=max_concurrency)
+        return {
+            "count": len(results),
+            "all_succeeded": all(r.exit_code == 0 and not r.timed_out for r in results),
+            "results": [r.to_dict() for r in results],
+        }
+
+    @mcp.tool()
+    def octopus_tunnel(
+        action: str = "list",
+        node_id: str = "",
+        local_port: int = 6006,
+        remote_port: int = 6006,
+        remote_host: str = "127.0.0.1",
+        tunnel_id: str = "",
+    ) -> dict[str, Any]:
+        """Manage local SSH port-forwarding tunnels (`start`, `list`, `stop`) for TensorBoard, Jupyter, or inference servers."""
+        if action == "list":
+            return {"tunnels": ctx.runner.list_tunnels()}
+        if action == "start":
+            node = ctx.registry.get_node(node_id)
+            info = ctx.runner.start_tunnel(node, local_port=local_port, remote_port=remote_port, remote_host=remote_host)
+            return {"ok": True, "tunnel": info}
+        if action == "stop":
+            ok = ctx.runner.stop_tunnel(tunnel_id)
+            return {"ok": ok, "tunnel_id": tunnel_id}
+        raise ValueError(f"Unsupported tunnel action: {action}")
+
+    # ------------------------------------------------------------------
+    # 4. Detached Background Jobs (`tmux` / `nohup`) & Parallel Dispatch
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    async def octopus_launch_job(
+        node_id: str,
+        command: str,
+        name: str = "",
+        workdir: str | None = None,
+        gpu_indices: list[int] | None = None,
+        env_vars: dict[str, str] | None = None,
+        project: str = "default",
+        experiment: str = "",
+        auto_shutdown: bool = False,
+        start_billing: bool = True,
+    ) -> dict[str, Any]:
+        """Launch a disconnect-safe detached background job (`tmux` with `nohup` fallback) and optionally start GPU cost tracking."""
+        node = ctx.registry.get_node(node_id)
+        job = await ctx.jobs.launch_job(
+            node=node,
+            runner=ctx.runner,
+            command=command,
+            name=name or command[:36],
+            workdir=workdir,
+            gpu_indices=gpu_indices,
+            env_vars=env_vars,
+            project=project,
+            experiment=experiment,
+            auto_shutdown=auto_shutdown,
+        )
+        billing_sess = None
+        if start_billing and node.cost_policy.hourly_rate > 0:
+            active_for_node = [s for s in ctx.ledger.list_sessions(active_only=True) if s.node_id == node_id]
+            if not active_for_node:
+                gpu_cnt = len(gpu_indices) if gpu_indices else 1
+                billing_sess = ctx.ledger.start_session(
+                    node,
+                    project=project,
+                    experiment=experiment,
+                    job_id=job.job_id,
+                    gpu_count=gpu_cnt,
+                ).to_dict()
+        return {"ok": True, "job": job.to_dict(), "billing_session": billing_sess}
+
+    @mcp.tool()
+    async def octopus_launch_parallel_jobs(
+        jobs_spec: list[dict[str, Any]],
+        project: str = "default",
+        start_billing: bool = True,
+    ) -> dict[str, Any]:
+        """Concurrently launch multiple detached ablation/training jobs across multiple SSH nodes/GPUs.
+
+        Each item in `jobs_spec`: `{"node_id": str, "command": str, "name"?: str, "workdir"?: str, "gpu_indices"?: list[int], "experiment"?: str, "auto_shutdown"?: bool}`.
+        """
+        targets = []
+        for item in jobs_spec:
+            node = ctx.registry.get_node(item["node_id"])
+            targets.append(
+                {
+                    "node": node,
+                    "command": item["command"],
+                    "name": item.get("name", ""),
+                    "workdir": item.get("workdir"),
+                    "gpu_indices": item.get("gpu_indices"),
+                    "env_vars": item.get("env_vars"),
+                    "project": item.get("project", project),
+                    "experiment": item.get("experiment", ""),
+                    "auto_shutdown": bool(item.get("auto_shutdown", False)),
+                }
+            )
+        launched = await ctx.jobs.launch_parallel_jobs(targets, ctx.runner)
+        started_sessions = []
+        if start_billing:
+            active_nodes = {s.node_id for s in ctx.ledger.list_sessions(active_only=True)}
+            for job in launched:
+                node = ctx.registry.get_node(job.node_id)
+                if node.cost_policy.hourly_rate > 0 and node.node_id not in active_nodes:
+                    sess = ctx.ledger.start_session(
+                        node,
+                        project=job.project,
+                        experiment=job.experiment,
+                        job_id=job.job_id,
+                        gpu_count=len(job.gpu_indices) if job.gpu_indices else 1,
+                    )
+                    active_nodes.add(node.node_id)
+                    started_sessions.append(sess.to_dict())
+        return {
+            "ok": True,
+            "launched_count": len(launched),
+            "jobs": [j.to_dict() for j in launched],
+            "billing_sessions_started": started_sessions,
+        }
+
+    @mcp.tool()
+    async def octopus_job_status(
+        job_id: str | None = None,
+        node_id: str | None = None,
+        refresh_running: bool = True,
+    ) -> dict[str, Any]:
+        """Check and refresh status (`running`, `succeeded`, `failed`, `stopped`) of detached remote jobs."""
+        if job_id:
+            j = ctx.jobs.get_job(job_id)
+            if refresh_running:
+                node = ctx.registry.get_node(j.node_id)
+                j = await ctx.jobs.refresh_job(job_id, node, ctx.runner)
+            return {"jobs": [j.to_dict()]}
+
+        all_jobs = ctx.jobs.list_jobs(node_id=node_id)
+        out = []
+        for j in all_jobs:
+            if refresh_running and j.status == "running":
+                try:
+                    node = ctx.registry.get_node(j.node_id)
+                    j = await ctx.jobs.refresh_job(j.job_id, node, ctx.runner)
+                except KeyError:
+                    pass
+            out.append(j.to_dict())
+        return {"count": len(out), "jobs": out}
+
+    @mcp.tool()
+    async def octopus_job_logs(job_id: str, lines: int = 80) -> dict[str, Any]:
+        """Tail the latest stdout/stderr lines of a detached remote job."""
+        job = ctx.jobs.get_job(job_id)
+        node = ctx.registry.get_node(job.node_id)
+        text = await ctx.jobs.tail_logs(job_id, node, ctx.runner, lines=lines)
+        return {"job_id": job_id, "node_id": job.node_id, "lines": lines, "logs": text}
+
+    @mcp.tool()
+    async def octopus_stop_job(job_id: str) -> dict[str, Any]:
+        """Stop/kill a running detached remote job."""
+        job = ctx.jobs.get_job(job_id)
+        node = ctx.registry.get_node(job.node_id)
+        updated = await ctx.jobs.stop_job(job_id, node, ctx.runner)
+        return {"ok": True, "job": updated.to_dict()}
+
+    # ------------------------------------------------------------------
+    # 5. Incremental Sync & Cloud Storage (WebDAV / 网盘 rclone)
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    async def octopus_sync(
+        node_id: str,
+        local_path: str,
+        remote_path: str,
+        direction: str = "push",
+        excludes: list[str] | None = None,
+        delete: bool = False,
+        dry_run: bool = False,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Incrementally sync files (`push` local->remote or `pull` remote->local) via rsync over SSH (with tar-over-SSH fallback)."""
+        node = ctx.registry.get_node(node_id)
+        return await sync_files(
+            node=node,
+            local_path=local_path,
+            remote_path=remote_path,
+            direction=direction,
+            excludes=excludes,
+            delete=delete,
+            dry_run=dry_run,
+            env_path=ctx.env_path,
+            timeout=timeout,
+        )
+
+    @mcp.tool()
+    def octopus_storage_add(
+        profile_id: str,
+        kind: str = "webdav",
+        endpoint_url: str = "",
+        username: str = "",
+        password_env_var: str | None = None,
+        rclone_remote: str = "",
+        base_path: str = "/",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Register a WebDAV (Jianguoyun/Nextcloud/AList) or `rclone` cloud-drive (AliyunDrive/BaiduPCS/OneDrive/S3/OSS) profile."""
+        prof = StorageProfile(
+            profile_id=profile_id,
+            kind=kind,
+            endpoint_url=endpoint_url,
+            username=username,
+            password_env_var=password_env_var,
+            rclone_remote=rclone_remote,
+            base_path=base_path,
+            notes=notes,
+        )
+        saved = ctx.storage_registry.upsert_profile(prof)
+        return {"ok": True, "profile": saved.to_dict()}
+
+    @mcp.tool()
+    def octopus_storage_list() -> dict[str, Any]:
+        """List registered WebDAV and cloud-drive storage profiles."""
+        return {"profiles": [p.to_dict() for p in ctx.storage_registry.list_profiles()]}
+
+    @mcp.tool()
+    async def octopus_webdav_list(
+        profile_id: str,
+        dav_path: str = "/",
+        node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List directory contents on a WebDAV server (either directly from a remote compute node or locally)."""
+        node = ctx.registry.get_node(node_id) if node_id else None
+        items = await ctx.storage.webdav_list(
+            profile_id=profile_id,
+            dav_path=dav_path,
+            node=node,
+            runner=ctx.runner if node else None,
+        )
+        return {"profile_id": profile_id, "dav_path": dav_path, "items": items}
+
+    @mcp.tool()
+    async def octopus_webdav_transfer(
+        profile_id: str,
+        node_id: str,
+        direction: str,
+        node_path: str,
+        dav_path: str,
+        timeout: float = 1800.0,
+    ) -> dict[str, Any]:
+        """Zero-dependency direct transfer (`upload` node->WebDAV or `download` WebDAV->node) bypassing local laptop bandwidth."""
+        node = ctx.registry.get_node(node_id)
+        return await ctx.storage.webdav_transfer(
+            profile_id=profile_id,
+            direction=direction,
+            node_path=node_path,
+            dav_path=dav_path,
+            node=node,
+            runner=ctx.runner,
+            timeout=timeout,
+        )
+
+    @mcp.tool()
+    async def octopus_rclone_transfer(
+        profile_id: str,
+        node_id: str,
+        direction: str,
+        node_path: str,
+        cloud_path: str,
+        mode: str = "copy",
+        transfers: int = 8,
+        timeout: float = 1800.0,
+    ) -> dict[str, Any]:
+        """Transfer datasets/checkpoints directly between a remote GPU node and an rclone cloud drive (`upload` or `download`)."""
+        node = ctx.registry.get_node(node_id)
+        res = await ctx.storage.rclone_transfer(
+            profile_id=profile_id,
+            direction=direction,
+            node_path=node_path,
+            cloud_path=cloud_path,
+            node=node,
+            runner=ctx.runner,
+            mode=mode,
+            transfers=transfers,
+            timeout=timeout,
+        )
+        return res.to_dict()
+
+    # ------------------------------------------------------------------
+    # 6. University / Lab Slurm Cluster Tools
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    async def octopus_slurm_partitions(node_id: str) -> dict[str, Any]:
+        """List Slurm partitions, node availability, time limits, and GRES GPUs via `sinfo`."""
+        node = ctx.registry.get_node(node_id)
+        parts = await ctx.slurm.partitions(node, ctx.runner)
+        return {"node_id": node_id, "partitions": parts}
+
+    @mcp.tool()
+    async def octopus_slurm_submit(
+        node_id: str,
+        job_name: str,
+        command: str,
+        partition: str = "",
+        gpus: int = 1,
+        gpu_type: str = "",
+        nodes: int = 1,
+        cpus_per_task: int = 8,
+        mem: str = "32G",
+        time_limit: str = "24:00:00",
+        workdir: str = "",
+        account: str = "",
+        qos: str = "",
+        setup_commands: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate an `#SBATCH` batch script and submit a GPU/CPU job to a Slurm login node."""
+        node = ctx.registry.get_node(node_id)
+        spec = SlurmJobSpec(
+            job_name=job_name,
+            command=command,
+            partition=partition,
+            gpus=gpus,
+            gpu_type=gpu_type,
+            nodes=nodes,
+            cpus_per_task=cpus_per_task,
+            mem=mem,
+            time_limit=time_limit,
+            workdir=workdir or node.workdir,
+            account=account,
+            qos=qos,
+            setup_commands=setup_commands or [],
+        )
+        return await ctx.slurm.submit(node, ctx.runner, spec)
+
+    @mcp.tool()
+    async def octopus_slurm_queue(node_id: str, user: str | None = None) -> dict[str, Any]:
+        """Inspect queued and running Slurm jobs via `squeue`."""
+        node = ctx.registry.get_node(node_id)
+        jobs = await ctx.slurm.queue(node, ctx.runner, user=user)
+        ctx.latest_slurm_jobs = [j.to_dict() for j in jobs]
+        return {"node_id": node_id, "jobs": ctx.latest_slurm_jobs}
+
+    @mcp.tool()
+    async def octopus_slurm_cancel(node_id: str, slurm_id: str) -> dict[str, Any]:
+        """Cancel a Slurm job via `scancel`."""
+        node = ctx.registry.get_node(node_id)
+        res = await ctx.slurm.cancel(node, ctx.runner, slurm_id)
+        return res.to_dict()
+
+    @mcp.tool()
+    async def octopus_slurm_accounting(node_id: str, slurm_ids: list[str] | None = None) -> dict[str, Any]:
+        """Fetch completed Slurm job runtime, exit code, and allocated GPUs via `sacct`."""
+        node = ctx.registry.get_node(node_id)
+        rows = await ctx.slurm.accounting(node, ctx.runner, slurm_ids=slurm_ids)
+        return {"node_id": node_id, "records": rows}
+
+    # ------------------------------------------------------------------
+    # 7. GPU Cost Accounting & Billing Ledger Tools
+    # ------------------------------------------------------------------
+    @mcp.tool()
+    def octopus_cost_estimate(
+        gpu_model: str = "RTX 4090",
+        hourly_rate: float | None = None,
+        duration_hours: float = 1.0,
+        gpu_count: int = 1,
+        billing_mode: str = "per_gpu",
+        currency: str = "CNY",
+        provider: str = "autodl",
+        storage_hours: float = 0.0,
+        stopped_storage_hourly_rate: float = 0.0,
+    ) -> dict[str, Any]:
+        """Estimate compute & storage cost before launching experiments, using market preset rates or a custom hourly rate."""
+        suggestion = suggest_gpu_rate(gpu_model, currency=currency, provider=provider)
+        eff_rate = hourly_rate if hourly_rate is not None else float(suggestion["hourly_rate_per_gpu"])
+        est = estimate_cost(
+            hourly_rate=eff_rate,
+            duration_hours=duration_hours,
+            gpu_count=gpu_count,
+            billing_mode=billing_mode,
+            currency=currency,
+            storage_hours=storage_hours,
+            stopped_storage_hourly_rate=stopped_storage_hourly_rate,
+        )
+        return {"rate_source": suggestion, "estimate": est}
+
+    @mcp.tool()
+    def octopus_cost_start(
+        node_id: str,
+        project: str = "default",
+        experiment: str = "",
+        gpu_count: int = 1,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Start an active GPU cost billing session for a registered node."""
+        node = ctx.registry.get_node(node_id)
+        sess = ctx.ledger.start_session(node, project=project, experiment=experiment, gpu_count=gpu_count, notes=notes)
+        return {"ok": True, "session": sess.to_dict()}
+
+    @mcp.tool()
+    def octopus_cost_stop(
+        node_id: str | None = None,
+        session_id: str | None = None,
+        switch_to_storage_only: bool = False,
+    ) -> dict[str, Any]:
+        """Stop active GPU billing session(s) or switch a stopped rental container to disk-storage-only billing."""
+        if switch_to_storage_only and session_id:
+            s = ctx.ledger.switch_to_stopped_storage(session_id)
+            return {"ok": True, "session": s.to_dict()}
+        closed = ctx.ledger.stop_session(session_id=session_id, node_id=node_id)
+        return {"ok": True, "stopped_count": len(closed), "sessions": [s.to_dict() for s in closed]}
+
+    @mcp.tool(meta=INLINE_META)
+    def octopus_cost_summary(
+        project: str | None = None,
+        node_id: str | None = None,
+    ) -> CallToolResult:
+        """Summarize GPU spend across currencies, projects, and nodes (splitting active compute vs. idle waste and budget alerts)."""
+        summary = ctx.ledger.summarize(nodes=ctx.registry.list_nodes(), project=project, node_id=node_id)
+        text = f"Octopus Cost Summary: {json.dumps(summary['totals_by_currency'], ensure_ascii=False)}"
+        return _tool_result(text, ctx.build_dashboard_state({"cost": summary}))
+
+    @mcp.tool()
+    def octopus_cost_export(fmt: str = "csv", output_path: str | None = None) -> dict[str, Any]:
+        """Export the full GPU cost accounting ledger as CSV or JSON."""
+        report = ctx.ledger.export_report(fmt=fmt, output_path=output_path)
+        return {"fmt": fmt, "output_path": output_path, "report": report}
+
+    # ------------------------------------------------------------------
+    # 8. App-Only Tools Driving Interactive Side-Pane Actions
+    # ------------------------------------------------------------------
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_refresh(probe: bool = False) -> CallToolResult:
+        nodes = ctx.registry.list_nodes()
+        if probe and nodes:
+            tels = await probe_fleet(nodes, ctx.runner)
+            for n, t in zip(nodes, tels):
+                ctx.record_probe_and_lifecycle(n, t)
+        for j in ctx.jobs.list_jobs(status="running"):
+            try:
+                node = ctx.registry.get_node(j.node_id)
+                await ctx.jobs.refresh_job(j.job_id, node, ctx.runner)
+            except Exception:
+                pass
+        return _tool_result("Refreshed", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_probe_node(node_id: str) -> CallToolResult:
+        node = ctx.registry.get_node(node_id)
+        tel = await probe_node(node, ctx.runner)
+        ctx.record_probe_and_lifecycle(node, tel)
+        return _tool_result(f"Probed {node_id}", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_import_ssh_config() -> CallToolResult:
+        ctx.registry.import_from_ssh_config()
+        return _tool_result("Imported SSH config", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_add_node(
+        ssh_command: str,
+        node_id: str | None = None,
+        password_env_var: str | None = None,
+        role: str = "direct",
+        hourly_rate: float = 0.0,
+        currency: str = "CNY",
+        billing_mode: str = "per_gpu",
+    ) -> CallToolResult:
+        octopus_add_node(
+            ssh_command=ssh_command,
+            node_id=node_id,
+            password_env_var=password_env_var,
+            role=role,
+            hourly_rate=hourly_rate,
+            currency=currency,
+            billing_mode=billing_mode,
+        )
+        return _tool_result("Added node", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_toggle_billing(node_id: str, active: bool) -> CallToolResult:
+        if active:
+            node = ctx.registry.get_node(node_id)
+            ctx.ledger.start_session(node)
+        else:
+            ctx.ledger.stop_session(node_id=node_id)
+        return _tool_result("Updated billing", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_shutdown_node(node_id: str) -> CallToolResult:
+        await octopus_shutdown_node(node_id=node_id)
+        return _tool_result(f"Shutdown {node_id}", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_job_action(job_id: str, action: str) -> CallToolResult:
+        job = ctx.jobs.get_job(job_id)
+        node = ctx.registry.get_node(job.node_id)
+        extra: dict[str, Any] = {}
+        if action == "refresh":
+            await ctx.jobs.refresh_job(job_id, node, ctx.runner)
+        elif action == "tail":
+            extra["log_output"] = await ctx.jobs.tail_logs(job_id, node, ctx.runner, lines=100)
+        elif action == "stop":
+            await ctx.jobs.stop_job(job_id, node, ctx.runner)
+        return _tool_result(f"Job {action}", ctx.build_dashboard_state(extra))
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_export_cost(fmt: str = "csv") -> CallToolResult:
+        report = ctx.ledger.export_report(fmt=fmt)
+        return _tool_result("Exported cost", ctx.build_dashboard_state({"report": report}))
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_add_storage(
+        profile_id: str,
+        kind: str = "webdav",
+        endpoint_url: str = "",
+        rclone_remote: str = "",
+        username: str = "",
+        password_env_var: str | None = None,
+    ) -> CallToolResult:
+        octopus_storage_add(
+            profile_id=profile_id,
+            kind=kind,
+            endpoint_url=endpoint_url,
+            rclone_remote=rclone_remote,
+            username=username,
+            password_env_var=password_env_var,
+        )
+        return _tool_result("Added storage", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_stop_tunnel(tunnel_id: str) -> CallToolResult:
+        ctx.runner.stop_tunnel(tunnel_id)
+        return _tool_result("Stopped tunnel", ctx.build_dashboard_state())
+
+    return mcp, ctx
+
+
+def main(argv: list[str] | None = None) -> None:
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    parser = argparse.ArgumentParser(description="Octopus Cloud Compute FastMCP Server")
+    parser.add_argument("--data-dir", default=os.environ.get("OCTOPUS_DATA_DIR", "~/.gemini/octopus_data"))
+    parser.add_argument("--env-path", default="~/.env")
+    parser.add_argument("--bridge-port", type=int, default=int(os.environ.get("OCTOPUS_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT))))
+    parser.add_argument("--no-bridge", action="store_true")
+    parser.add_argument("--print-bridge-token", action="store_true", help="Print the local browser extension pairing token and exit")
+    args = parser.parse_args(argv)
+
+    mcp, ctx = create_octopus_server(
+        data_dir=args.data_dir,
+        env_path=args.env_path,
+        bridge_port=args.bridge_port,
+        start_bridge=not args.no_bridge and not args.print_bridge_token,
+    )
+    if args.print_bridge_token:
+        sys.stdout.write(ctx.bridge.token + "\n")
+        return
+
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        ctx.bridge.stop()
+
+
+if __name__ == "__main__":
+    main()

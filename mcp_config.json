@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "octopus": {
+      "command": "/bin/bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/octopus-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

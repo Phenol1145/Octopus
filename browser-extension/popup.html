@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Octopus Cloud Compute Companion</title>
+  <style>
+    :root {
+      --bg-base: #0b1120;
+      --bg-card: #131c31;
+      --bg-input: #090e1a;
+      --border: #1e293b;
+      --border-hover: #334155;
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --text-main: #f1f5f9;
+      --text-muted: #94a3b8;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --danger: #fb7185;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      width: 390px;
+      min-height: 460px;
+      max-height: 600px;
+      overflow-y: auto;
+      background: var(--bg-base);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .header {
+      padding: 13px 15px;
+      background: linear-gradient(180deg, #17233b 0%, #0b1120 100%);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+    }
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .burn-box {
+      text-align: right;
+    }
+    .burn-label {
+      font-size: 10px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .burn-val {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .container {
+      padding: 12px 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #cbd5e1;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .status-pill.ok {
+      background: rgba(74, 222, 128, 0.14);
+      color: var(--ok);
+      border-color: rgba(74, 222, 128, 0.35);
+    }
+    .status-pill.warn {
+      background: rgba(251, 191, 36, 0.14);
+      color: var(--warn);
+      border-color: rgba(251, 191, 36, 0.35);
+    }
+    .status-pill.err {
+      background: rgba(251, 113, 133, 0.14);
+      color: var(--danger);
+      border-color: rgba(251, 113, 133, 0.35);
+    }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 100px 1fr;
+      gap: 8px;
+    }
+    .grid-equal {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .field label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    select {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid #293548;
+      background: var(--bg-input);
+      color: var(--text-main);
+      font-size: 12px;
+      outline: none;
+    }
+    input:focus,
+    select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.15);
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 7px;
+    }
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      transition: filter 0.12s ease, border-color 0.12s ease;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      flex: 1;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: none;
+      background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .btn-primary:hover {
+      filter: brightness(1.08);
+    }
+    .btn-secondary {
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #e2e8f0;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .btn-secondary:hover {
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-stop {
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(251, 113, 133, 0.45);
+      background: rgba(251, 113, 133, 0.13);
+      color: #fda4af;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .btn-stop:hover {
+      background: rgba(251, 113, 133, 0.24);
+    }
+    .banner {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      word-break: break-word;
+    }
+    .banner.show {
+      display: block;
+    }
+    .banner.ok {
+      background: rgba(74, 222, 128, 0.14);
+      border: 1px solid rgba(74, 222, 128, 0.35);
+      color: #86efac;
+    }
+    .banner.err {
+      background: rgba(251, 113, 133, 0.14);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      color: #fda4af;
+    }
+    .detected-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .detected-chip {
+      text-align: left;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0e1628;
+      color: var(--text-main);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .detected-chip.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+    }
+    .detected-chip-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .detected-chip-cmd {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .enroll-panel {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px dashed #263449;
+    }
+    .enroll-panel.open {
+      display: flex;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .check-row input {
+      accent-color: var(--accent);
+    }
+    .nodes-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .node-item {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0e1628;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .node-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .node-name {
+      font-weight: 700;
+      font-size: 12px;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .node-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mini-tag {
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+    }
+    .mini-tag.billing {
+      background: rgba(74, 222, 128, 0.15);
+      color: #4ade80;
+    }
+    .empty-hint {
+      font-size: 11.5px;
+      color: #64748b;
+      text-align: center;
+      padding: 8px 4px;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="Octopus" />
+      <div>
+        <div class="brand-title">Octopus Companion</div>
+        <div class="brand-sub">SSH 算力桥接与实时计费守护</div>
+      </div>
+    </div>
+    <div class="burn-box">
+      <div class="burn-label">Fleet Burn Rate</div>
+      <div class="burn-val" id="fleet-burn">¥0.00/h</div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="global-banner" class="banner"></div>
+
+    <!-- 1. Bridge Connection Settings -->
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">1. 本机 Bridge 连接 (127.0.0.1)</span>
+        <span class="status-pill" id="conn-pill"><span class="dot"></span><span id="conn-text">检测中...</span></span>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="bridge-port">端口 (Port)</label>
+          <input type="number" id="bridge-port" value="27182" min="1" max="65535" />
+        </div>
+        <div class="field">
+          <label for="pairing-token">Pairing Token</label>
+          <input type="password" id="pairing-token" placeholder="粘贴 Octopus 配对令牌" autocomplete="off" />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn-secondary" id="save-bridge-btn" style="flex:1;">保存并测试连接</button>
+        <button type="button" class="btn-secondary" id="refresh-status-btn" title="刷新节点与计费状态">↻ 刷新</button>
+      </div>
+    </section>
+
+    <!-- 2. Active Tab Scanner & Quick Enroll Form -->
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">2. 网页 SSH 探测与快速导入</span>
+        <button type="button" class="btn-secondary" id="manual-toggle-btn">+ 手动填写</button>
+      </div>
+      <button type="button" class="btn-primary" id="scan-tab-btn">🔍 扫描当前标签页 SSH 实例</button>
+
+      <div id="detected-container" class="detected-list"></div>
+
+      <div id="enroll-panel" class="enroll-panel">
+        <div class="grid-equal">
+          <div class="field">
+            <label for="f-node-id">节点 ID (node_id)</label>
+            <input type="text" id="f-node-id" class="mono" placeholder="autodl-westb-38122" />
+          </div>
+          <div class="field">
+            <label for="f-project">项目标签 (project)</label>
+            <input type="text" id="f-project" value="default" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="f-ssh-cmd">SSH 命令</label>
+          <input type="text" id="f-ssh-cmd" class="mono" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" />
+        </div>
+
+        <div class="field">
+          <label for="f-password">SSH 密码 (直写本机 ~/.env 0600，可留空)</label>
+          <input type="password" id="f-password" placeholder="粘贴实例密码" autocomplete="new-password" />
+        </div>
+
+        <div class="field">
+          <label for="f-workdir">工作目录 (workdir)</label>
+          <input type="text" id="f-workdir" class="mono" placeholder="/root/autodl-tmp" />
+        </div>
+
+        <div class="grid-equal">
+          <div class="field">
+            <label for="f-rate">每小时费率</label>
+            <input type="number" id="f-rate" step="0.01" min="0" placeholder="2.48" />
+          </div>
+          <div class="field">
+            <label for="f-currency">币种</label>
+            <select id="f-currency">
+              <option value="CNY">CNY (￥)</option>
+              <option value="USD">USD ($)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-equal">
+          <div class="field">
+            <label for="f-billing-mode">计费模式</label>
+            <select id="f-billing-mode">
+              <option value="per_instance">整机 (per_instance)</option>
+              <option value="per_gpu">按卡 (per_gpu)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-budget">预算上限 (可选)</label>
+            <input type="number" id="f-budget" step="0.5" min="0" placeholder="50.00" />
+          </div>
+        </div>
+
+        <div class="grid-equal">
+          <div class="field">
+            <label for="f-gpu-model">GPU 型号</label>
+            <input type="text" id="f-gpu-model" placeholder="RTX 4090" />
+          </div>
+          <div class="field">
+            <label for="f-gpu-count">GPU 数量</label>
+            <input type="number" id="f-gpu-count" min="1" step="1" value="1" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="f-start-billing" checked />
+          <span>立即开启计费追踪 (start_billing)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="f-auto-shutdown" />
+          <span>空闲超时自动关机止损 (auto_shutdown_on_idle)</span>
+        </label>
+
+        <button type="button" class="btn-primary" id="submit-enroll-btn">🐙 立即导入至 Octopus</button>
+      </div>
+    </section>
+
+    <!-- 3. Registered Nodes List -->
+    <section class="card">
+      <div class="card-head">
+        <span class="card-title">3. 已注册 Octopus 算力节点</span>
+        <span id="nodes-count-label" style="font-size:11px;color:#94a3b8;">0 台</span>
+      </div>
+      <div id="nodes-list" class="nodes-list">
+        <div class="empty-hint">连接本机 Bridge 后显示已纳管节点</div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="src/popup.js"></script>
+</body>
+</html>
