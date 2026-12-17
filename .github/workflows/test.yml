@@ -1,0 +1,35 @@
+name: Octopus tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install and build in an isolated home
+        run: HOME="$RUNNER_TEMP/octopus-home" ./scripts/install.sh
+      - name: Test dashboard and browser companion
+        run: |
+          node --test ui/tests/*.test.mjs browser-extension/tests/*.test.mjs
+          node browser-extension/build.mjs
+          git diff --exit-code -- browser-extension/src/content.js
+      - name: Test Python service
+        run: |
+          .venv/bin/python -m pip install pytest
+          .venv/bin/python -m pytest -ra

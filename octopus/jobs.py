@@ -80,6 +80,46 @@ async def _invoke_runner(
     return res
 
 
+# Serialize successful auto-shutdown completions *before* publishing exit_code.
+# Otherwise two jobs finishing together could each see the other as finished.
+# mkdir works on minimal images without flock. An interrupted guard fails closed.
+_SHUTDOWN_GUARD = r"""
+_oct_jobs="$HOME/.octopus/jobs"
+_oct_lock="$HOME/.octopus/.shutdown-lock"
+_oct_claim() {
+    mkdir "$_oct_lock" 2>/dev/null || return 1
+    trap 'rmdir "$_oct_lock/active" 2>/dev/null; rmdir "$_oct_lock"' EXIT
+}
+_oct_all_finished() {
+    local dir status
+    [[ -r "$_oct_jobs" && -x "$_oct_jobs" ]] || return 1
+    shopt -s nullglob dotglob
+    for dir in "$_oct_jobs"/*; do
+        [[ -f "$dir/exit_code" ]] || return 1
+        status=$(<"$dir/exit_code") || return 1
+        [[ "$status" =~ ^(0|[1-9][0-9]?[0-9]?)$ ]] && (( status <= 255 )) || return 1
+    done
+}
+_oct_can_shutdown() {
+    # Close admission only after an idle scan, then catch any racing launch.
+    _oct_all_finished && mkdir "$_oct_lock/active" && _oct_all_finished
+}
+"""
+
+
+def build_idle_shutdown_script(shutdown_cmd: str) -> str:
+    """Refuse idle shutdown if any Octopus job in this remote HOME is unaccounted for."""
+    if not shutdown_cmd.strip():
+        raise ValueError("A shutdown command is required")
+    script = _SHUTDOWN_GUARD + """
+mkdir -p "$_oct_jobs" && _oct_claim && _oct_can_shutdown || {
+    echo 'Octopus cannot confirm all jobs have finished or shutdown is already in progress' >&2
+    exit 1
+}
+""" + shutdown_cmd
+    return "bash -c " + shlex.quote(script)
+
+
 def build_detached_launch_script(
     job_id: str,
     command: str,
@@ -88,6 +128,7 @@ def build_detached_launch_script(
     env_vars: dict[str, str] | None = None,
     auto_shutdown: bool = False,
     shutdown_cmd: str = "sudo -n shutdown -h now || shutdown -h now",
+    batch_job_ids: list[str] | None = None,
 ) -> str:
     """Build a self-recording detached remote launch script with tmux -> nohup fallback."""
     jid = _validate_job_id(job_id)
@@ -98,6 +139,7 @@ def build_detached_launch_script(
         f'JOB_DIR="$HOME/.octopus/jobs/{jid}"',
         'mkdir -p "$JOB_DIR"',
         'printf \'%s\\n\' "$$" > "$JOB_DIR/pid"',
+        "(",  # Keep job-specific environment overrides out of the shutdown guard.
     ]
 
     if gpu_indices is not None and len(gpu_indices) > 0:
@@ -112,18 +154,43 @@ def build_detached_launch_script(
 
     run_lines.extend(
         [
-            "(",
             f"  mkdir -p {workdir_expr} && cd {workdir_expr} || exit 1",
             command,
             ")",
             "ec=$?",
             'date +%s > "$JOB_DIR/finished_at.tmp" && mv -f "$JOB_DIR/finished_at.tmp" "$JOB_DIR/finished_at"',
-            'printf \'%s\\n\' "$ec" > "$JOB_DIR/exit_code.tmp" && mv -f "$JOB_DIR/exit_code.tmp" "$JOB_DIR/exit_code"',
         ]
     )
 
     if auto_shutdown:
-        run_lines.append(shutdown_cmd)
+        run_lines.extend([
+            _SHUTDOWN_GUARD,
+            "claimed=no",
+            'if [ "$ec" -eq 0 ]; then',
+            '  for attempt in {1..20}; do',
+            '    if _oct_claim; then claimed=yes; break; fi',
+            '    sleep 0.05',
+            '  done',
+            'fi',
+        ])
+
+    run_lines.append(
+        'printf \'%s\\n\' "$ec" > "$JOB_DIR/exit_code.tmp" && mv -f "$JOB_DIR/exit_code.tmp" "$JOB_DIR/exit_code" || exit "$ec"'
+    )
+
+    if auto_shutdown:
+        # A very short job can finish before the next SSH submission starts.
+        for peer in batch_job_ids or ():
+            run_lines.append(f'[[ -d "$_oct_jobs/{_validate_job_id(peer)}" ]] || exit "$ec"')
+        run_lines.extend([
+            'if [[ $claimed == yes ]] && _oct_can_shutdown; then',
+            "(",
+            shutdown_cmd,
+            ")",
+            "else",
+            "  echo 'Octopus skipped automatic shutdown: job failed, jobs pending or state uncertain' >&2",
+            "fi",
+        ])
 
     run_lines.append('exit "$ec"')
     run_sh_body = "\n".join(run_lines) + "\n"
@@ -133,8 +200,13 @@ def build_detached_launch_script(
     tmux_session = f"oct_{jid}"
 
     outer_lines = [
-        f"mkdir -p {remote_dir}",
-        f"rm -f {remote_dir}/exit_code {remote_dir}/finished_at",
+        # Register before testing the shutdown gate so a concurrent scan can see us.
+        f"mkdir -p ~/.octopus/jobs && mkdir {remote_dir} || exit 1",
+        'if [ -d "$HOME/.octopus/.shutdown-lock/active" ]; then',
+        f"  rmdir {remote_dir}",
+        "  echo 'Octopus shutdown in progress' >&2",
+        "  exit 1",
+        "fi",
         f"cat <<'{delim}' > {remote_dir}/run.sh",
         run_sh_body.rstrip("\n"),
         delim,
@@ -222,8 +294,11 @@ class JobManager:
         project: str = "default",
         experiment: str = "",
         auto_shutdown: bool = False,
+        *,
+        job_id: str | None = None,
+        batch_job_ids: list[str] | None = None,
     ) -> RemoteJob:
-        job_id = f"job-{uuid.uuid4().hex[:8]}"
+        job_id = job_id or f"job-{uuid.uuid4().hex[:8]}"
         effective_workdir = workdir if workdir is not None else node.workdir
         shutdown_cmd = node.lifecycle.shutdown_command or "sudo -n shutdown -h now || shutdown -h now"
 
@@ -235,6 +310,7 @@ class JobManager:
             env_vars=env_vars,
             auto_shutdown=auto_shutdown,
             shutdown_cmd=shutdown_cmd,
+            batch_job_ids=batch_job_ids,
         )
 
         res = await _invoke_runner(runner, node, launch_script)
@@ -282,8 +358,12 @@ class JobManager:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
         sem = asyncio.Semaphore(max_concurrency)
+        job_ids = [f"job-{uuid.uuid4().hex[:8]}" for _ in targets]
+        by_node: dict[str, list[str]] = {}
+        for item, job_id in zip(targets, job_ids):
+            by_node.setdefault(item["node"].node_id, []).append(job_id)
 
-        async def _launch_one(item: dict[str, Any]) -> RemoteJob:
+        async def _launch_one(item: dict[str, Any], job_id: str) -> RemoteJob:
             async with sem:
                 return await self.launch_job(
                     node=item["node"],
@@ -296,9 +376,11 @@ class JobManager:
                     project=item.get("project", "default"),
                     experiment=item.get("experiment", ""),
                     auto_shutdown=bool(item.get("auto_shutdown", False)),
+                    job_id=job_id,
+                    batch_job_ids=by_node[item["node"].node_id],
                 )
 
-        return list(await asyncio.gather(*(_launch_one(t) for t in targets)))
+        return list(await asyncio.gather(*(_launch_one(t, jid) for t, jid in zip(targets, job_ids))))
 
     async def refresh_job(
         self,

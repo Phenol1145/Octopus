@@ -1591,7 +1591,7 @@
 
         <div class="oct-footer">
           <button type="button" class="oct-btn-primary" id="oct-enroll-btn">🐙 同步至 Antigravity Octopus</button>
-          <button type="button" class="oct-btn-stop" id="oct-stop-billing-btn">停止该节点计费</button>
+          <button type="button" class="oct-btn-stop" id="oct-stop-billing-btn">停止本地记账</button>
         </div>
       </aside>
     `;
@@ -1936,7 +1936,7 @@
         pwdInput.value = "";
         shadowRoot.getElementById("oct-node-id").value = payload.node_id;
         const pwdNote = hadPassword ? "密码已安全存入本机 ~/.env" : "密钥认证已绑定";
-        const billNote = startBilling ? "计费已开启" : "计费待命";
+        const billNote = startBilling ? "本地记账已开启" : "计费待命";
         showStatusBanner(
           "ok",
           `✅ 已同步至 Antigravity Octopus！${pwdNote}，${billNote} (${payload.node_id})`
@@ -1953,7 +1953,7 @@
     async function handleStopBilling() {
       const nodeId = shadowRoot.getElementById("oct-node-id").value.trim();
       if (!nodeId) {
-        showStatusBanner("err", "请先选择或填写需要停止计费的 node_id");
+        showStatusBanner("err", "请先选择或填写需要停止本地记账的 node_id");
         return;
       }
       const stopBtn = shadowRoot.getElementById("oct-stop-billing-btn");
@@ -1964,10 +1964,10 @@
       });
       stopBtn.disabled = false;
       if (res.ok) {
-        showStatusBanner("ok", `⏹ 已停止节点 ${nodeId} 的实时计费会话`);
+        showStatusBanner("ok", `⏹ 已停止节点 ${nodeId} 的本地记账，云端实例仍需单独关闭`);
         await refreshBridgeStatus();
       } else {
-        showStatusBanner("err", `❌ 停止计费失败: ${res.error || "未知错误"}`);
+        showStatusBanner("err", `❌ 停止本地记账失败: ${res.error || "未知错误"}`);
       }
     }
     function openDrawerForKey(key) {

@@ -185,7 +185,8 @@ class NodeTelemetry:
     disk_free_gib: float = 0.0
     hostname: str = ""
     error: str | None = None
-    probed_at: float = field(default_factory=time.time)
+    probed_at: float = field(default_factory=lambda: time.time())
+    gpu_sample_valid: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

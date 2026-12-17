@@ -17,7 +17,7 @@ interface DashboardState {
   tunnels: any[];
   slurm_jobs: any[];
   idle_alerts: any[];
-  bridge?: { url?: string; port?: number; token?: string; running?: boolean };
+  bridge?: { url?: string; port?: number; running?: boolean };
 }
 
 interface NodeFormState {
@@ -83,7 +83,7 @@ const FALLBACK_PROVIDERS: any[] = [
     default_hourly_rate: 2.3,
     default_stopped_storage_hourly_rate: 0.0,
     provider_budget_limit: null,
-    default_auto_shutdown_on_idle: true,
+    default_auto_shutdown_on_idle: false,
   },
   {
     provider_id: 'runpod',
@@ -252,7 +252,6 @@ const state: {
   logTitle: string;
   logText: string;
   csvReport: string;
-  showBridgeToken: boolean;
   estPreset: string;
   estRate: number;
   estCurrency: string;
@@ -273,7 +272,6 @@ const state: {
   logTitle: '',
   logText: '',
   csvReport: '',
-  showBridgeToken: false,
   estPreset: 'RTX 4090',
   estRate: 2.4,
   estCurrency: 'CNY',
@@ -588,7 +586,10 @@ function mergePayload(payload: any) {
   if (Array.isArray(payload.tunnels)) state.data.tunnels = payload.tunnels;
   if (Array.isArray(payload.slurm_jobs)) state.data.slurm_jobs = payload.slurm_jobs;
   if (Array.isArray(payload.idle_alerts)) state.data.idle_alerts = payload.idle_alerts;
-  if (payload.bridge && typeof payload.bridge === 'object') state.data.bridge = payload.bridge;
+  if (payload.bridge && typeof payload.bridge === 'object') {
+    const { url, port, running } = payload.bridge;
+    state.data.bridge = { url, port, running };
+  }
 }
 
 async function callTool(name: string, args: Record<string, unknown> = {}) {
@@ -604,7 +605,7 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
       const errTxt = res?.content?.[0]?.text || 'Tool returned an error';
       state.statusMsg = `Error: ${errTxt}`;
     } else {
-      state.statusMsg = '';
+      state.statusMsg = name === 'octopus_app_shutdown_node' ? res?.content?.[0]?.text || '' : '';
     }
     return res;
   } catch (err: any) {
@@ -695,9 +696,17 @@ function renderAlerts(): string {
   }
 
   for (const a of idleAlerts) {
-    msgs.push(
-      `空转告警 [${esc(a.node_id)}]: GPU 已连续空闲 ${Number(a.idle_minutes).toFixed(1)} 分钟，请及时停止计费或关机！`
-    );
+    const node = esc(a.node_id);
+    if (a.shutdown?.ok) {
+      msgs.push(`[${node}] 已执行空闲关机命令，请在云平台确认是否已停止扣费。`);
+    } else if (a.shutdown) {
+      hasCritical = true;
+      msgs.push(`[${node}] 自动关机未确认，本地记账状态未变。请检查云平台。`);
+    } else if (a.reason === 'Unfinished Octopus jobs') {
+      msgs.push(`[${node}] 仍有未结束的作业，已跳过空闲关机。`);
+    } else {
+      msgs.push(`[${node}] 已连续空闲 ${Number(a.idle_minutes).toFixed(1)} 分钟，请检查是否还需保留实例。`);
+    }
   }
 
   if (!msgs.length) return '';
@@ -989,10 +998,10 @@ function renderNodeCard(n: any, activeNodeIds: Set<string>): string {
         </div>
         <div class="actions">
           <button data-action="probe-node" data-node="${esc(n.node_id)}">探测 GPU</button>
-          <button data-action="toggle-billing" data-node="${esc(n.node_id)}" data-active="${isBilling ? '1' : '0'}">${isBilling ? '结束计费' : '开始计费'}</button>
+          <button data-action="toggle-billing" data-node="${esc(n.node_id)}" data-active="${isBilling ? '1' : '0'}">${isBilling ? '停止本地记账' : '开始本地记账'}</button>
           ${canContext ? `<button data-action="attach-node" data-node="${esc(n.node_id)}">附加到对话</button>` : ''}
           ${canMessage ? `<button data-action="ask-run" data-node="${esc(n.node_id)}">调度任务</button>` : ''}
-          <button class="danger" data-action="shutdown-node" data-node="${esc(n.node_id)}">关机释放</button>
+          <button class="danger" data-action="shutdown-node" data-node="${esc(n.node_id)}" ${state.loading ? 'disabled' : ''}>请求关机</button>
         </div>
       </div>
       <div style="color:var(--text-secondary);font-size:11.5px;">
@@ -1658,14 +1667,50 @@ function renderCostTab(): string {
   `;
 }
 
+// The secret stays out of dashboard snapshots and model context. A late
+// response must never reveal it after the user has left the pairing view.
+let pairingCode = '';
+let pendingReveal: symbol | null = null;
+
+function hidePairingCode() {
+  pendingReveal = null;
+  pairingCode = '';
+}
+
+async function revealPairingCode() {
+  const request = Symbol();
+  pendingReveal = request;
+  render();
+  try {
+    const result = await app.callServerTool({ name: 'octopus_app_reveal_bridge_token', arguments: {} });
+    if (pendingReveal !== request) return;
+    const code = result._meta?.['octopus/bridgeToken'];
+    if (result.isError || typeof code !== 'string' || !code) throw new Error();
+    pairingCode = code;
+    state.statusMsg = '';
+  } catch {
+    if (pendingReveal === request) state.statusMsg = 'Error: 无法读取配对码，请检查插件连接或使用本地命令行。';
+  } finally {
+    if (pendingReveal === request) {
+      pendingReveal = null;
+      render();
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && (pendingReveal || pairingCode)) {
+    hidePairingCode();
+    render();
+  }
+});
+
 function renderStorageTab(): string {
   const profiles = state.data.storage_profiles || [];
   const tunnels = state.data.tunnels || [];
   const slurm = state.data.slurm_jobs || [];
   const bridge = state.data.bridge || {};
   const bridgeUrl = bridge.url || 'http://127.0.0.1:27182';
-  const bridgeTok = bridge.token || '';
-  const maskedTok = bridgeTok ? (state.showBridgeToken ? bridgeTok : `${bridgeTok.slice(0, 6)}••••••••••••••••${bridgeTok.slice(-4)}`) : '(初始化中)';
 
   const profRows = profiles.length
     ? profiles
@@ -1719,12 +1764,13 @@ function renderStorageTab(): string {
           <span class="badge ${bridge.running ? 'ok' : 'info'}">${bridge.running ? 'Listening' : 'Ready'}</span>
         </div>
         <div class="actions">
-          <button data-action="toggle-bridge-token">${state.showBridgeToken ? '隐藏配对码' : '显示配对码'}</button>
+          ${pairingCode ? '<button data-action="copy-bridge-token">复制配对码</button>' : ''}
+          <button data-action="toggle-bridge-token">${pairingCode ? '隐藏配对码' : pendingReveal ? '取消读取' : '显示配对码'}</button>
         </div>
       </div>
       <div style="font-size:12px;color:var(--text-secondary);">
         在 Chrome / Edge / Arc 安装 <code>browser-extension/</code> 后，填入以下本机回环地址与配对码，即可在 AutoDL / RunPod / Vast.ai 网页内直接识别并一键导入算力实例：<br/>
-        Bridge URL: <code>${esc(bridgeUrl)}</code> &nbsp;·&nbsp; Pairing Token: <code style="user-select:all;">${esc(maskedTok)}</code>
+        Bridge URL: <code>${esc(bridgeUrl)}</code> &nbsp;·&nbsp; Pairing Token: <code style="user-select:all;">${esc(pairingCode || '••••••••')}</code>
       </div>
     </div>
 
@@ -1904,6 +1950,7 @@ document.addEventListener('click', async (ev) => {
 
   const tab = target.getAttribute('data-tab') as TabKey | null;
   if (tab) {
+    if (tab !== 'storage') hidePairingCode();
     state.tab = tab;
     render();
     return;
@@ -2194,7 +2241,16 @@ document.addEventListener('click', async (ev) => {
     const tunnelId = target.getAttribute('data-tunnel') || '';
     await callTool('octopus_app_stop_tunnel', { tunnel_id: tunnelId });
   } else if (action === 'toggle-bridge-token') {
-    state.showBridgeToken = !state.showBridgeToken;
+    if (!pairingCode && !pendingReveal) return revealPairingCode();
+    hidePairingCode();
+    render();
+  } else if (action === 'copy-bridge-token' && pairingCode) {
+    try {
+      await navigator.clipboard.writeText(pairingCode);
+      state.statusMsg = '配对码已复制';
+    } catch {
+      state.statusMsg = '当前环境无法访问剪贴板，请手动复制配对码。';
+    }
     render();
   }
 });

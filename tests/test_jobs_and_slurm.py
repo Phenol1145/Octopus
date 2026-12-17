@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+import octopus.jobs as jobs
 from octopus.jobs import JobManager, build_detached_launch_script
 from octopus.models import (
     CommandResult,
@@ -283,6 +284,110 @@ def test_job_manager_nohup_fallback_cuda_env_and_auto_shutdown(tmp_path: Path):
         # Auto-shutdown hook must execute right after recording exit_code
         await _wait_until(lambda: shutdown_marker.exists())
         assert shutdown_marker.read_text(encoding="utf-8") == "off"
+
+    asyncio.run(_scenario())
+
+
+@pytest.mark.parametrize("use_tmux", [False, True])
+def test_auto_shutdown_only_after_last_detached_job_finishes(tmp_path: Path, use_tmux: bool):
+    async def _scenario():
+        home = tmp_path / "home"
+        runner = LocalBashRunner(home, _make_isolated_bin(tmp_path, include_fake_tmux=use_tmux))
+        node = ComputeNode(
+            node_id="test", host="test.invalid",
+            lifecycle=LifecyclePolicy(shutdown_command='echo called >> "$HOME/hooks"'),
+        )
+        mgr = JobManager(tmp_path / "state")
+        release = home / "release"
+        try:
+            slow, fast = await mgr.launch_parallel_jobs([
+                {"node": node, "auto_shutdown": True,
+                 "command": 'for i in {1..200}; do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1'},
+                {"node": node, "auto_shutdown": True, "command": "true"},
+            ], runner)
+            root = home / ".octopus/jobs"
+            await _wait_until(lambda: (root / fast.job_id / "exit_code").exists())
+            assert not (root / slow.job_id / "exit_code").exists()
+            assert not (home / "hooks").exists()
+        finally:
+            release.touch()
+        await _wait_until(lambda: (home / "hooks").exists())
+        assert (root / slow.job_id / "exit_code").read_text().strip() == "0"
+        assert (home / "hooks").read_text().splitlines() == ["called"]
+
+    asyncio.run(_scenario())
+
+
+def test_auto_shutdown_skips_failure_and_pending_batch_peer(tmp_path: Path):
+    async def _scenario():
+        home = tmp_path / "home"
+        runner = LocalBashRunner(home, _make_isolated_bin(tmp_path, include_fake_tmux=True))
+        node = ComputeNode(
+            node_id="test", host="test.invalid",
+            lifecycle=LifecyclePolicy(shutdown_command='echo called >> "$HOME/hooks"'),
+        )
+        mgr = JobManager(tmp_path / "state")
+        failed = await mgr.launch_job(node, runner, "exit 23", auto_shutdown=True)
+        root = home / ".octopus/jobs"
+        await _wait_until(lambda: (root / failed.job_id / "exit_code").exists())
+        assert (root / failed.job_id / "exit_code").read_text().strip() == "23"
+        assert not (home / "hooks").exists()
+        # Only one launch can be submitted at a time; the first may finish
+        # even before the second launch has been sent over SSH.
+        first, last = await mgr.launch_parallel_jobs([
+            {"node": node, "auto_shutdown": True, "command": "true"},
+            {"node": node, "auto_shutdown": True, "command": 'test ! -e "$HOME/hooks"'},
+        ], runner, max_concurrency=1)
+        await _wait_until(lambda: (root / last.job_id / "exit_code").exists())
+        assert (root / first.job_id / "exit_code").read_text().strip() == "0"
+        assert (root / last.job_id / "exit_code").read_text().strip() == "0"
+        await _wait_until(lambda: (home / "hooks").exists())
+        assert (home / "hooks").read_text().splitlines() == ["called"]
+
+    asyncio.run(_scenario())
+
+
+def test_idle_shutdown_refuses_uncertain_remote_state_and_propagates_hook_status(tmp_path: Path):
+    async def _scenario():
+        home = tmp_path / "home"
+        runner = LocalBashRunner(home, _make_isolated_bin(tmp_path, include_fake_tmux=False))
+        node = ComputeNode(node_id="test", host="test.invalid")
+        script = jobs.build_idle_shutdown_script('echo called >> "$HOME/hooks"')
+        assert (await runner.run(node, script)).exit_code == 0
+        job = home / ".octopus/jobs/job-existing"
+        job.mkdir(parents=True)
+        for state in (None, "", "broken", "0\n1", "256"):
+            if state is not None:
+                (job / "exit_code").write_text(state)
+            assert (await runner.run(node, script)).exit_code != 0
+        assert (home / "hooks").read_text().splitlines() == ["called"]
+        (job / "exit_code").write_text("17\n")
+        assert (await runner.run(node, jobs.build_idle_shutdown_script("exit 42"))).exit_code == 42
+        assert (await runner.run(node, script)).exit_code == 0
+        assert (home / "hooks").read_text().splitlines() == ["called", "called"]
+
+    asyncio.run(_scenario())
+
+
+def test_launch_refused_while_shutdown_hook_is_running(tmp_path: Path):
+    async def _scenario():
+        home = tmp_path / "home"
+        runner = LocalBashRunner(home, _make_isolated_bin(tmp_path, include_fake_tmux=False))
+        node = ComputeNode(node_id="test", host="test.invalid")
+        mgr = JobManager(tmp_path / "state")
+        script = jobs.build_idle_shutdown_script(
+            'touch "$HOME/started"; for i in {1..200}; do test -e "$HOME/release" && exit 0; sleep 0.05; done; exit 1'
+        )
+        task = asyncio.create_task(runner.run(node, script))
+        try:
+            await _wait_until(lambda: (home / "started").exists())
+            with pytest.raises(RuntimeError):
+                await mgr.launch_job(node, runner, 'touch "$HOME/unsafe"')
+        finally:
+            (home / "release").touch()
+            assert (await task).exit_code == 0
+        assert not (home / "unsafe").exists()
+        assert (await runner.run(node, jobs.build_idle_shutdown_script("true"))).exit_code == 0
 
     asyncio.run(_scenario())
 

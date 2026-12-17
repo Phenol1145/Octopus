@@ -66,13 +66,13 @@ def build_probe_command() -> str:
                 "if command -v nvidia-smi >/dev/null 2>&1; then "
                 "nvidia-smi --query-gpu=index,name,uuid,memory.used,memory.total,"
                 "utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit "
-                "--format=csv,noheader,nounits 2>/dev/null || true; fi"
+                "--format=csv,noheader,nounits 2>/dev/null || echo QUERY_FAILED; fi"
             ),
             'echo "===NVIDIA_PROCS==="',
             (
                 "if command -v nvidia-smi >/dev/null 2>&1; then "
                 "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory "
-                "--format=csv,noheader,nounits 2>/dev/null || true; fi"
+                "--format=csv,noheader,nounits 2>/dev/null || echo QUERY_FAILED; fi"
             ),
         ]
     )
@@ -273,6 +273,23 @@ def _parse_processes(
     return processes
 
 
+def _valid_gpu_sample(sections: dict[str, list[str]], gpus: list[GpuTelemetry], processes: list[GpuProcess]) -> bool:
+    """A failed query or N/A metric must never look like an idle GPU."""
+    rows = [line for line in sections.get("NVIDIA_GPU", []) if line.strip()]
+    if not gpus or len(rows) != len(gpus) or "NVIDIA_PROCS" not in sections:
+        return False
+    if len(processes) != sum(bool(line.strip()) for line in sections["NVIDIA_PROCS"]):
+        return False
+    for row, gpu in zip(rows, gpus):
+        try:
+            used, total, utilization = map(float, row.split(",")[3:6])
+        except ValueError:
+            return False
+        if not gpu.uuid or not (0 <= used <= total and 0 < total < math.inf and 0 <= utilization <= 100):
+            return False
+    return True
+
+
 def parse_probe_output(node_id: str, stdout: str, latency_ms: float = 0.0) -> NodeTelemetry:
     """Parse single-shot SSH probe stdout into a structured NodeTelemetry object."""
     sections = _split_sections(stdout)
@@ -294,6 +311,7 @@ def parse_probe_output(node_id: str, stdout: str, latency_ms: float = 0.0) -> No
         latency_ms=latency_ms,
         gpus=gpus,
         processes=processes,
+        gpu_sample_valid=_valid_gpu_sample(sections, gpus, processes),
         cpu_cores=cpu_cores,
         load_avg_1m=load_avg_1m,
         ram_used_mib=ram_used_mib,
@@ -443,7 +461,7 @@ def evaluate_idle_lifecycle(
     if should_shutdown:
         idle_reason = (
             f"idle timeout exceeded ({idle_minutes:.1f}m >= {policy.idle_timeout_minutes}m); "
-            "auto-shutdown triggered"
+            "auto-shutdown requested"
         )
     elif alert:
         idle_reason = (
