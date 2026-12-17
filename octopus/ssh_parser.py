@@ -301,6 +301,8 @@ def build_ssh_argv(
     batch_mode: bool | None = None,
     port_forwards: list[tuple[int, str, int]] | None = None,
     background_no_cmd: bool = False,
+    *,
+    require_known_hosts: bool = False,
 ) -> list[str]:
     """Construct canonical /usr/bin/ssh argv for a ComputeNode."""
     argv: list[str] = [
@@ -308,12 +310,15 @@ def build_ssh_argv(
         "-o",
         "ConnectTimeout=10",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        "StrictHostKeyChecking=yes" if require_known_hosts else "StrictHostKeyChecking=accept-new",
         "-o",
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=3",
     ]
+
+    if require_known_hosts:
+        argv.extend(["-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no"])
 
     if control_dir:
         expanded_ctl = os.path.expanduser(str(control_dir))

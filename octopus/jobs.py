@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+import fcntl
 import inspect
 import json
 import os
@@ -271,10 +273,19 @@ class JobManager:
                 job = RemoteJob.from_dict(item)
                 self._jobs[job.job_id] = job
 
-    def _save(self) -> None:
-        with self._lock:
+    def _save(self, changed: RemoteJob) -> None:
+        # The desktop app and the original plugin can have independent job
+        # managers. Merge the one changed job under an inter-process lock.
+        with self._lock, (self.data_dir / ".jobs.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            latest = JobManager(self.data_dir)._jobs
+            prior = latest.get(changed.job_id)
+            if prior and prior.status not in ("running", "unknown"):
+                self._jobs[changed.job_id] = prior
+                return
+            latest[changed.job_id] = changed
             serialized = json.dumps(
-                {"jobs": [j.to_dict() for j in self._jobs.values()]},
+                {"jobs": [j.to_dict() for j in latest.values()]},
                 indent=2,
                 ensure_ascii=False,
             )
@@ -346,7 +357,7 @@ class JobManager:
         )
         with self._lock:
             self._jobs[job.job_id] = job
-            self._save()
+            self._save(job)
         return job
 
     async def launch_parallel_jobs(
@@ -387,18 +398,23 @@ class JobManager:
         job_id: str,
         node: ComputeNode,
         runner: Any,
+        *,
+        persist: bool = True,
     ) -> RemoteJob:
+        """Probe status. Read-only observers receive a copy and never publish transitions."""
         job = self.get_job(job_id)
+        if not persist:
+            job = replace(job)
         jid = _validate_job_id(job.job_id)
-        fallback_pid = str(job.pid) if job.pid is not None else ""
-        tmux_sess = job.tmux_session or f"oct_{jid}"
+        fallback_pid = str(job.pid) if type(job.pid) is int and job.pid > 0 else ""
+        tmux_sess = shlex.quote(job.tmux_session or f"oct_{jid}")
 
         probe_cmd = "\n".join(
             [
                 f'_dir="$HOME/.octopus/jobs/{jid}"',
                 '[ -d "$_dir" ] && [ -x "$_dir" ] || exit 1',
                 "_alive=0",
-                f'if command -v tmux >/dev/null 2>&1 && tmux has-session -t "{tmux_sess}" 2>/dev/null; then _alive=1; fi',
+                f'if command -v tmux >/dev/null 2>&1 && tmux has-session -t {tmux_sess} 2>/dev/null; then _alive=1; fi',
                 '_pid=""',
                 'if [ -f "$_dir/pid" ]; then _pid=$(cat "$_dir/pid" 2>/dev/null | tr -d \'[:space:]\'); fi',
                 f'if [ -z "$_pid" ]; then _pid="{fallback_pid}"; fi',
@@ -450,8 +466,8 @@ class JobManager:
             else:
                 job.status = "stopped"
                 job.finished_at = parsed_fin or job.finished_at or time.time()
-            if job.status != previous:
-                self._save()
+            if persist and job.status != previous:
+                self._save(job)
         return job
 
     async def tail_logs(
@@ -484,25 +500,38 @@ class JobManager:
         job_id: str,
         node: ComputeNode,
         runner: Any,
+        *,
+        verify_process: bool = False,
     ) -> RemoteJob:
         job = self.get_job(job_id)
         if job.status not in ("running", "unknown"):
             return job
         jid = _validate_job_id(job.job_id)
-        tmux_sess = job.tmux_session or f"oct_{jid}"
-        fallback_pid = str(job.pid) if job.pid is not None else ""
+        tmux_sess = shlex.quote(job.tmux_session or f"oct_{jid}")
+        fallback_pid = str(job.pid) if type(job.pid) is int and job.pid > 1 else ""
+        checks = []
+        if verify_process:
+            # A previously recorded PID can have been recycled after a restart.
+            # Prefer missing a stop over terminating an unrelated process.
+            tmux_sess = shlex.quote(f"=oct_{jid}")
+            checks = [
+                '[ -n "$_pid" ] || exit 1',
+                f"ps -p \"$_pid\" -o command= | grep -Fq '/.octopus/jobs/{jid}/run.sh' || exit 1",
+            ]
 
         stop_cmd = "\n".join(
             [
                 f'_dir="$HOME/.octopus/jobs/{jid}"',
                 '[ -d "$_dir" ] || exit 1',
                 '[ ! -f "$_dir/exit_code" ] || exit 0',
-                "if command -v tmux >/dev/null 2>&1; then",
-                f'  tmux kill-session -t "{tmux_sess}" 2>/dev/null || true',
-                "fi",
                 '_pid=""',
                 'if [ -f "$_dir/pid" ]; then _pid=$(cat "$_dir/pid" 2>/dev/null | tr -d \'[:space:]\'); fi',
                 f'if [ -z "$_pid" ]; then _pid="{fallback_pid}"; fi',
+                'case "$_pid" in 0*|1|*[!0-9]*) exit 1;; esac',
+                *checks,
+                "if command -v tmux >/dev/null 2>&1; then",
+                f'  tmux kill-session -t {tmux_sess} 2>/dev/null || true',
+                "fi",
                 'if [ -n "$_pid" ]; then',
                 '  pkill -TERM -P "$_pid" 2>/dev/null || true',
                 '  kill -TERM -"$_pid" 2>/dev/null || true',

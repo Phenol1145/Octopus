@@ -69,7 +69,7 @@ export class JobFeed {
   }
 }
 
-interface Job {
+export interface Job {
   job_id: string;
   name: string;
   node_id: string;
@@ -109,6 +109,29 @@ function duration(seconds: number) {
 }
 
 export function renderMonitor(jobs: Job[], feed: JobFeed, esc: (x: unknown) => string) {
+  return renderMonitorBody(jobs, feed, esc, (j, running) => {
+    const id = esc(j.job_id);
+    const open = feed.logId === j.job_id;
+    const context = [j.project !== 'default' && j.project, j.experiment].filter(Boolean).join(' / ');
+    return `
+      <div class="task-line task-footer">
+        <span class="task-project">${esc(context || j.job_id)}${j.auto_shutdown && running ? ' · 完成后请求关机' : ''}</span>
+        <button class="ghost" data-action="tail-job" data-job="${id}" aria-expanded="${open}">${icon('terminal')}${open ? '收起日志' : '日志'}</button>
+        ${running ? `<button class="ghost stop" data-action="stop-job" data-job="${id}">终止</button>` : ''}
+      </div>
+      ${feed.confirmStop === j.job_id && running ? `<div class="stop-confirm">终止此任务？
+        <button data-action="cancel-stop">取消</button>
+        <button data-action="confirm-stop" data-job="${id}" class="danger">确认终止</button></div>` : ''}
+      ${open ? `<div class="log-pane"><div>${id} · ${esc(j.backend)} · 最近 80 行${feed.logError ? ' · 读取失败' : ''}</div>
+        <pre id="task-log" tabindex="0" class="log-box">${esc(feed.logText || (feed.logError ? '日志暂不可用' : '正在读取日志…'))}</pre></div>` : ''}`;
+  });
+}
+
+/** Keep management controls in the local dashboard bundle only. */
+export function renderMonitorBody(
+  jobs: Job[], feed: JobFeed, esc: (x: unknown) => string,
+  controls?: (job: Job, running: boolean) => string,
+) {
   const statusOf = (job: Job) => feed.unavailable.has(job.job_id) ? 'unknown' : job.status;
   const isActive = (j: Job) => ['running', 'unknown'].includes(statusOf(j));
   const active = jobs.filter(isActive).sort((a,b) => b.started_at-a.started_at);
@@ -119,11 +142,9 @@ export function renderMonitor(jobs: Job[], feed: JobFeed, esc: (x: unknown) => s
     const status = statusOf(j);
     const running = status === 'running';
     const offline = status === 'unknown';
-    const open = feed.logId === j.job_id;
     const end = j.finished_at || (running && feed.checkedAt);
     const elapsed = end && j.started_at ? duration(end - j.started_at) : '—';
     const gpu = j.gpu_indices?.length ? 'GPU ' + j.gpu_indices.join(', ') : '未指定 GPU';
-    const context = [j.project !== 'default' && j.project, j.experiment].filter(Boolean).join(' / ');
     const exit = status === 'failed' && j.exit_code != null ? ' · ' + esc(j.exit_code) : '';
     return `<article class="task-row ${esc(status)}" data-id="${id}">
       <div class="task-line">
@@ -136,16 +157,7 @@ export function renderMonitor(jobs: Job[], feed: JobFeed, esc: (x: unknown) => s
       </div>
       ${offline ? '<p class="task-note">暂时无法确认任务状态，将在下次更新时重试。</p>' : ''}
       ${isActive(j) ? renderMetrics(j, feed.metrics, esc) : ''}
-      <div class="task-line task-footer">
-        <span class="task-project">${esc(context || j.job_id)}${j.auto_shutdown && running ? ' · 完成后请求关机' : ''}</span>
-        <button class="ghost" data-action="tail-job" data-job="${id}" aria-expanded="${open}">${icon('terminal')}${open ? '收起日志' : '日志'}</button>
-        ${running ? `<button class="ghost stop" data-action="stop-job" data-job="${id}">终止</button>` : ''}
-      </div>
-      ${feed.confirmStop === j.job_id && running ? `<div class="stop-confirm">终止此任务？
-        <button data-action="cancel-stop">取消</button>
-        <button data-action="confirm-stop" data-job="${id}" class="danger">确认终止</button></div>` : ''}
-      ${open ? `<div class="log-pane"><div>${id} · ${esc(j.backend)} · 最近 80 行${feed.logError ? ' · 读取失败' : ''}</div>
-        <pre id="task-log" tabindex="0" class="log-box">${esc(feed.logText || (feed.logError ? '日志暂不可用' : '正在读取日志…'))}</pre></div>` : ''}
+      ${controls?.(j, running) || ''}
     </article>`;
   };
   const stamp = feed.checkedAt ? clock(feed.checkedAt) : '';
