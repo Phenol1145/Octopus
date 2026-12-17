@@ -4,7 +4,10 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-type TabKey = 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage';
+import { JobFeed, renderMonitor, icon } from './monitor';
+import { createJobDraft, renderNewJob, jobArgs, type JobDraft } from './new-job';
+
+type TabKey = 'new-node' | 'new-job' | 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage';
 
 interface DashboardState {
   nodes: any[];
@@ -242,15 +245,13 @@ const state: {
   tab: TabKey;
   loading: boolean;
   statusMsg: string;
-  showAddNode: boolean;
+  jobDraft: JobDraft;
   nodeFormDirty: boolean;
   nodeForm: NodeFormState;
   providerFilter: string;
   collapsedProviders: Record<string, boolean>;
   showProviderForm: boolean;
   providerForm: ProviderFormState;
-  logTitle: string;
-  logText: string;
   csvReport: string;
   estPreset: string;
   estRate: number;
@@ -259,18 +260,16 @@ const state: {
   estHours: number;
   data: DashboardState;
 } = {
-  tab: 'nodes',
+  tab: 'jobs',
   loading: false,
   statusMsg: '',
-  showAddNode: false,
+  jobDraft: createJobDraft(),
   nodeFormDirty: false,
   nodeForm: createDefaultNodeForm(),
   providerFilter: 'all',
   collapsedProviders: {},
   showProviderForm: false,
   providerForm: createEmptyProviderForm(),
-  logTitle: '',
-  logText: '',
   csvReport: '',
   estPreset: 'RTX 4090',
   estRate: 2.4,
@@ -303,6 +302,35 @@ const state: {
 const app = new App({ name: 'Octopus Compute', version: '0.2.0' }, {});
 let canMessage = false;
 let canContext = false;
+let connected = false;
+let returnTab: TabKey = 'jobs';
+let nodeReturn: TabKey = 'nodes';
+
+const feed = new JobFeed(
+  () => connected && !document.hidden && state.tab === 'jobs' && !state.loading,
+  async logId => {
+    const res = await app.callServerTool({
+      name: 'octopus_app_monitor', arguments: logId ? { log_job_id: logId } : {},
+    });
+    if (res.isError) throw new Error();
+    return res.structuredContent;
+  },
+  jobs => {
+    if (jobs) state.data.jobs = jobs;
+    render();
+  },
+);
+
+function navigate(tab: TabKey) {
+  if (tab !== 'storage') hidePairingCode();
+  feed.confirmStop = '';
+  state.statusMsg = '';
+  state.tab = tab;
+  render();
+  feed.refresh();
+}
+
+
 
 function esc(v: unknown): string {
   return String(v ?? '')
@@ -741,8 +769,8 @@ function renderDynamicAddNodeForm(): string {
     <div>
       <label>计费维度</label>
       <select id="inp-billing-mode" data-node-field="billing_mode">
-        <option value="per_gpu" ${nf.billing_mode === 'per_gpu' ? 'selected' : ''}>每张 GPU·小时 (per_gpu)</option>
-        <option value="per_instance" ${nf.billing_mode === 'per_instance' ? 'selected' : ''}>整机·小时 (per_instance)</option>
+        <option value="per_gpu" ${nf.billing_mode === 'per_gpu' ? 'selected' : ''}>按 GPU 小时</option>
+        <option value="per_instance" ${nf.billing_mode === 'per_instance' ? 'selected' : ''}>按整机小时</option>
       </select>
     </div>
     <div>
@@ -755,7 +783,7 @@ function renderDynamicAddNodeForm(): string {
     <div class="checkbox-group">
       <label class="checkbox-label">
         <input id="inp-auto-shutdown" data-node-field="auto_shutdown_on_idle" type="checkbox" ${nf.auto_shutdown_on_idle ? 'checked' : ''} />
-        <span>空闲超时自动关机释放 (Auto-Shutdown on Idle)</span>
+        <span>GPU 持续空闲时自动关机（仅限专用节点）</span>
       </label>
     </div>
   `;
@@ -770,15 +798,15 @@ function renderDynamicAddNodeForm(): string {
         <input id="inp-ssh" data-node-field="ssh_command" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" value="${esc(nf.ssh_command)}" />
       </div>
       <div>
-        <label>节点 ID (可选，留空自动生成)</label>
+        <label>节点 ID（可选）</label>
         <input id="inp-node-id" data-node-field="node_id" placeholder="${esc(nf.provider)}-4090-1" value="${esc(nf.node_id)}" />
       </div>
       <div>
-        <label>密码环境变量 (~/.env 中的变量名)</label>
+        <label>密码变量名（~/.env）</label>
         <input id="inp-pass-env" data-node-field="password_env_var" placeholder="${esc(selectedProv?.default_password_env_var || 'OCTOPUS_SSH_PASS')}" value="${esc(nf.password_env_var)}" />
       </div>
       <div>
-        <label>高速工作目录 (Workdir)</label>
+        <label>工作目录</label>
         <input id="inp-workdir" data-node-field="workdir" placeholder="/root/autodl-tmp" value="${esc(nf.workdir)}" />
       </div>
       ${costFieldsHtml}
@@ -896,25 +924,21 @@ function renderDynamicAddNodeForm(): string {
     `;
   }
 
-  const patterns = Array.isArray(selectedProv?.host_patterns) && selectedProv.host_patterns.length
-    ? `域名识别规则: ${selectedProv.host_patterns.join(', ')}`
-    : '自定义连接参数';
-
   return `
     <div class="card">
       <div class="card-header">
         <div class="card-title">
-          <span>按平台模板添加算力节点</span>
+          <span>连接设置</span>
           <span class="badge info">${esc(formModeLabel(formMode))}</span>
         </div>
         <div class="actions">
           <button class="btn-sm" data-action="goto-providers">配置平台模板</button>
-          <button class="btn-sm" data-action="toggle-add-node">收起</button>
+
         </div>
       </div>
       <div class="form-grid">
         <div style="grid-column: 1 / -1;">
-          <label>算力平台 (Provider 模板 — 切换自动填充默认目录、单价与认证方式 · ${esc(patterns)})</label>
+          <label>算力平台</label>
           <select id="inp-provider">${providerOptions}</select>
         </div>
         ${modeSpecificHtml}
@@ -1037,15 +1061,12 @@ function renderNodesTab(): string {
     state.providerFilter = 'all';
   }
 
-  const topControls = state.showAddNode
-    ? renderDynamicAddNodeForm()
-    : `
-      <div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="primary" data-action="toggle-add-node">+ 添加 SSH 算力节点</button>
-        <button data-action="import-ssh-config">导入 ~/.ssh/config</button>
-        <button data-action="goto-providers">管理平台模板 (${getEffectiveProviders().length})</button>
-      </div>
-    `;
+  const topControls = `
+    <div class="actions" style="margin-bottom:12px">
+      <button data-action="probe-fleet" ${state.loading ? 'disabled' : ''}>探测全部 GPU</button>
+      <button data-action="import-ssh-config" ${state.loading ? 'disabled' : ''}>导入 SSH 配置</button>
+      ${canContext ? '<button data-action="attach-fleet">附加算力摘要</button>' : ''}
+    </div>`;
 
   const filterBarHtml = allNodes.length
     ? `
@@ -1072,7 +1093,7 @@ function renderNodesTab(): string {
   if (!allNodes.length) {
     return (
       topControls +
-      `<div class="empty">暂未注册云算力节点。点击上方「+ 添加 SSH 算力节点」按平台模板快速接入 AutoDL / RunPod / 高校 Slurm 集群，或前往「平台模板」定制专属集群参数。</div>`
+      `<div class="empty">暂未注册云算力节点。点击上方「新建节点」按平台模板快速接入 AutoDL / RunPod / 高校 Slurm 集群，或前往「平台模板」定制专属集群参数。</div>`
     );
   }
 
@@ -1249,8 +1270,8 @@ function renderProviderEditorForm(): string {
         <div>
           <label>计费维度 (default_billing_mode)</label>
           <select id="prov-billing-mode" data-prov-field="default_billing_mode">
-            <option value="per_gpu" ${pf.default_billing_mode === 'per_gpu' ? 'selected' : ''}>每张 GPU·小时 (per_gpu)</option>
-            <option value="per_instance" ${pf.default_billing_mode === 'per_instance' ? 'selected' : ''}>整机·小时 (per_instance)</option>
+            <option value="per_gpu" ${pf.default_billing_mode === 'per_gpu' ? 'selected' : ''}>按 GPU 小时</option>
+            <option value="per_instance" ${pf.default_billing_mode === 'per_instance' ? 'selected' : ''}>按整机小时</option>
           </select>
         </div>
         <div>
@@ -1409,63 +1430,6 @@ function renderProvidersTab(): string {
     .join('');
 
   return `${headerActions}${formHtml}<div class="provider-grid">${cardsHtml}</div>`;
-}
-
-function renderJobsTab(): string {
-  const jobs = state.data.jobs;
-  const logPanel = state.logText
-    ? `<div class="card">
-        <div class="card-header">
-          <div class="card-title">任务日志: ${esc(state.logTitle)}</div>
-          <button data-action="close-log">关闭日志</button>
-        </div>
-        <pre class="log-box">${esc(state.logText)}</pre>
-      </div>`
-    : '';
-
-  if (!jobs.length) {
-    return logPanel + `<div class="empty">暂无远端后台作业记录。通过 Octopus 启动的 tmux/nohup 防断线训练与多节点并行消融任务会在此实时展示。</div>`;
-  }
-
-  const rows = jobs
-    .slice()
-    .reverse()
-    .map((j: any) => {
-      const stClass = j.status === 'succeeded' ? 'ok' : j.status === 'running' ? 'info' : j.status === 'failed' ? 'err' : 'warn';
-      const gpus = Array.isArray(j.gpu_indices) && j.gpu_indices.length ? `GPU [${j.gpu_indices.join(',')}]` : 'All/CPU';
-      return `
-        <tr>
-          <td><code>${esc(j.job_id)}</code><br/><span style="color:var(--text-secondary);font-size:11px;">${esc(j.name)}</span></td>
-          <td>${esc(j.node_id)}<br/><span class="badge">${esc(j.backend)} · ${esc(gpus)}</span></td>
-          <td>${esc(j.project)}${j.experiment ? ` / ${esc(j.experiment)}` : ''}</td>
-          <td><span class="badge ${stClass}">${esc(j.status)}${j.exit_code !== null && j.exit_code !== undefined ? ` (${j.exit_code})` : ''}</span></td>
-          <td>
-            <div class="actions">
-              <button data-action="refresh-job" data-job="${esc(j.job_id)}">刷新</button>
-              <button data-action="tail-job" data-job="${esc(j.job_id)}">日志</button>
-              ${j.status === 'running' ? `<button class="danger" data-action="stop-job" data-job="${esc(j.job_id)}">终止</button>` : ''}
-            </div>
-          </td>
-        </tr>
-      `;
-    })
-    .join('');
-
-  return `
-    ${logPanel}
-    <div class="card">
-      <div class="card-header">
-        <div class="card-title">防断线后台作业池 (tmux / nohup)</div>
-        <button data-action="refresh-all">刷新全部状态</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Job</th><th>节点 & 卡号</th><th>项目 / 实验</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    </div>
-  `;
 }
 
 function formatBreakdownCell(entry: any, fallbackCur = 'CNY'): string {
@@ -1699,6 +1663,7 @@ async function revealPairingCode() {
 }
 
 document.addEventListener('visibilitychange', () => {
+  feed.refresh();
   if (document.hidden && (pendingReveal || pairingCode)) {
     hidePairingCode();
     render();
@@ -1824,44 +1789,66 @@ function render() {
   const root = document.getElementById('app');
   if (!root) return;
 
-  const tabBody =
-    state.tab === 'nodes'
-      ? renderNodesTab()
-      : state.tab === 'providers'
-      ? renderProvidersTab()
-      : state.tab === 'jobs'
-      ? renderJobsTab()
-      : state.tab === 'cost'
-      ? renderCostTab()
-      : renderStorageTab();
+  const message = state.statusMsg && !state.statusMsg.startsWith('Running ')
+    ? `<div role="status" class="notice ${state.statusMsg.startsWith('Error:') ? 'error' : ''}">${esc(state.statusMsg.replace(/^Error: /, ''))}</div>` : '';
+  const busy = state.loading ? 'disabled' : '';
+  if (state.tab === 'new-node' || state.tab === 'new-job') {
+    const job = state.tab === 'new-job';
+    root.innerHTML = `<main class="creation">
+      <button class="ghost back" data-action="back" ${busy}>${icon('back')} 返回</button>
+      <h1>${job ? '新建任务' : '新建节点'}</h1>
+      ${message}
+      ${job ? renderNewJob(state.jobDraft, state.data.nodes, state.loading) : renderDynamicAddNodeForm()}
+    </main>`;
+    return;
+  }
+  const tabBody = state.tab === 'jobs' ? renderMonitor(state.data.jobs, feed, esc)
+    : state.tab === 'nodes' ? renderNodesTab()
+    : state.tab === 'providers' ? renderProvidersTab()
+    : state.tab === 'cost' ? renderCostTab() : renderStorageTab();
+  const tabs = [['jobs','任务'], ['nodes','节点'], ['cost','费用'], ['providers','平台'], ['storage','工具']];
+  const currentLog = root.querySelector?.('#task-log');
+  const scrollTop = currentLog?.scrollTop || 0;
+  const follow = !currentLog || currentLog.scrollHeight - scrollTop - currentLog.clientHeight < 12;
+  const focused = document.activeElement;
+  const focusedAction = focused?.getAttribute('data-action');
+  const focusedJob = focused?.getAttribute('data-job');
 
   root.innerHTML = `
-    <div class="topbar">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <span>Octopus Cloud Compute</span>
-        ${state.statusMsg ? `<span class="badge ${state.statusMsg.startsWith('Error:') ? 'err' : 'info'}">${esc(state.statusMsg)}</span>` : ''}
-      </div>
+    <header class="topbar">
+      <div class="brand"><svg class="octo" width="26" height="26" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+        <path d="M5 15a11 11 0 0 1 22 0v4c0 3 1.2 4 3 4v4a7 7 0 0 1-7-7v4a5 5 0 0 0 2 4l-3 2c-3-2-4-4-4-8v-1h-4v1c0 4-1 6-4 8l-3-2a5 5 0 0 0 2-4v-4a7 7 0 0 1-7 7v-4c1.8 0 3-1 3-4z"/>
+        <circle cx="12" cy="15" r="2" fill="var(--bg-primary)"/><circle cx="20" cy="15" r="2" fill="var(--bg-primary)"/>
+      </svg>Octopus</div>
       <div class="actions">
-        <button class="primary" data-action="probe-fleet" ${state.loading ? 'disabled' : ''}>探测全集群 GPU</button>
-        <button data-action="refresh-all" ${state.loading ? 'disabled' : ''}>刷新面板</button>
-        ${canContext ? `<button data-action="attach-fleet">附加算力摘要到对话</button>` : ''}
+        <button data-action="toggle-add-node" ${busy}>${icon('plus')}新建节点</button>
+        <button class="primary" data-action="new-job" ${busy}>${icon('plus')}新建任务</button>
       </div>
-    </div>
-    ${renderKpis()}
+    </header>
+    <nav class="tabs" aria-label="工作区">
+      ${tabs.map(([key,label]) => `<button class="tab ${key === state.tab ? 'active' : ''}" data-tab="${key}" ${key === state.tab ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
+    </nav>
+    ${message}
+    ${state.tab === 'nodes' ? renderKpis() : ''}
     ${renderAlerts()}
-    <div class="tabs">
-      <button class="tab ${state.tab === 'nodes' ? 'active' : ''}" data-tab="nodes">算力节点 & GPU (${state.data.nodes.length})</button>
-      <button class="tab ${state.tab === 'providers' ? 'active' : ''}" data-tab="providers">平台模板 (${getEffectiveProviders().length})</button>
-      <button class="tab ${state.tab === 'jobs' ? 'active' : ''}" data-tab="jobs">后台作业 (${state.data.jobs.length})</button>
-      <button class="tab ${state.tab === 'cost' ? 'active' : ''}" data-tab="cost">成本核算</button>
-      <button class="tab ${state.tab === 'storage' ? 'active' : ''}" data-tab="storage">Slurm / 网盘 / 隧道</button>
-    </div>
-    <div>${tabBody}</div>
+    ${tabBody}
   `;
+  const log = root.querySelector?.('#task-log');
+  if (log) log.scrollTop = follow ? log.scrollHeight : scrollTop;
+  if (focusedAction) {
+    Array.from(root.querySelectorAll('button')).find(button =>
+      button.dataset.action === focusedAction && button.getAttribute('data-job') === focusedJob
+    )?.focus({ preventScroll: true });
+  } else if (focused === currentLog) log?.focus({ preventScroll: true });
 }
 
 function syncFieldChange(el: HTMLElement) {
+  const field = el.getAttribute('data-job-field');
+  if (field && Object.hasOwn(state.jobDraft, field)) {
+    const input = el as HTMLInputElement;
+    (state.jobDraft as any)[field] = input.type === 'checkbox' ? input.checked : input.value;
+    return;
+  }
   const nodeField = el.getAttribute('data-node-field') as keyof NodeFormState | null;
   if (nodeField) {
     state.nodeFormDirty = true;
@@ -1904,6 +1891,11 @@ document.addEventListener('change', (ev) => {
   const el = ev.target as HTMLElement;
   if (!el) return;
 
+  if (el.hasAttribute('data-job-field')) {
+    syncFieldChange(el);
+    if (el.id === 'job-node') render();
+    return;
+  }
   if (el.id === 'inp-provider') {
     const newProv = (el as HTMLSelectElement).value;
     state.nodeFormDirty = true;
@@ -1950,28 +1942,43 @@ document.addEventListener('click', async (ev) => {
 
   const tab = target.getAttribute('data-tab') as TabKey | null;
   if (tab) {
-    if (tab !== 'storage') hidePairingCode();
-    state.tab = tab;
-    render();
+    navigate(tab);
     return;
   }
 
   const action = target.getAttribute('data-action');
   if (!action) return;
 
-  if (action === 'toggle-add-node') {
-    state.showAddNode = !state.showAddNode;
-    if (state.showAddNode && !state.nodeFormDirty) {
-      const initialProv =
-        state.providerFilter !== 'all'
-          ? state.providerFilter
-          : getEffectiveProviders()[0]?.provider_id || 'autodl';
+  if (action === 'back') {
+    navigate(state.tab === 'new-node' ? nodeReturn : returnTab);
+  } else if (action === 'new-job') {
+    returnTab = state.tab;
+    navigate('new-job');
+  } else if (action === 'submit-job') {
+    if (state.loading) return;
+    try {
+      const args = jobArgs(state.jobDraft, state.data.nodes);
+      const res = await callTool('octopus_app_launch_job', args);
+      if (res && !res.isError && res.structuredContent?.launched_job_id) {
+        state.jobDraft = createJobDraft();
+        feed.paused = false;
+        feed.logId = '';
+        navigate('jobs');
+      }
+    } catch (err) {
+      state.statusMsg = 'Error: ' + (err as Error).message;
+      render();
+    }
+  } else if (action === 'toggle-add-node') {
+    if (!state.nodeFormDirty) {
+      const initialProv = state.providerFilter !== 'all'
+        ? state.providerFilter : getEffectiveProviders()[0]?.provider_id || 'autodl';
       applyProviderToNodeForm(initialProv, false);
     }
-    render();
+    nodeReturn = state.tab;
+    navigate('new-node');
   } else if (action === 'goto-providers') {
-    state.tab = 'providers';
-    render();
+    navigate('providers');
   } else if (action === 'filter-provider') {
     state.providerFilter = target.getAttribute('data-provider') || 'all';
     render();
@@ -1986,9 +1993,8 @@ document.addEventListener('click', async (ev) => {
     if (pid) {
       state.nodeFormDirty = true;
       applyProviderToNodeForm(pid, true);
-      state.tab = 'nodes';
-      state.showAddNode = true;
-      render();
+      nodeReturn = state.tab;
+      navigate('new-node');
     }
   } else if (action === 'open-new-provider') {
     state.providerForm = createEmptyProviderForm();
@@ -2145,13 +2151,15 @@ document.addEventListener('click', async (ev) => {
     if (nf.proxy_jump.trim()) addArgs.proxy_jump = nf.proxy_jump.trim();
     if (budgetLimit !== undefined) addArgs.budget_limit = budgetLimit;
 
+    if (state.loading) return;
+    const previous = new Set(state.data.nodes.map(n => n.node_id));
     const res = await callTool('octopus_app_add_node', addArgs);
     if (res && !res.isError) {
-      state.showAddNode = false;
-      state.nodeForm.ssh_command = '';
-      state.nodeForm.host = '';
-      state.nodeForm.node_id = '';
-      render();
+      const added = state.data.nodes.find(n => !previous.has(n.node_id) && n.role === 'direct');
+      state.nodeFormDirty = false;
+      state.nodeForm = createDefaultNodeForm();
+      if (nodeReturn === 'new-job' && added) state.jobDraft.node_id = added.node_id;
+      navigate(nodeReturn === 'new-job' ? 'new-job' : 'nodes');
     }
   } else if (action === 'toggle-billing') {
     const nodeId = target.getAttribute('data-node') || '';
@@ -2199,23 +2207,32 @@ document.addEventListener('click', async (ev) => {
       role: 'user',
       content: [{ type: 'text', text: `请探测 Octopus 节点 ${nodeId} 的空闲 GPU 状态，并准备在该节点上同步代码并启动后台训练任务。` }],
     });
-  } else if (action === 'refresh-job') {
-    const jobId = target.getAttribute('data-job') || '';
-    await callTool('octopus_app_job_action', { job_id: jobId, action: 'refresh' });
-  } else if (action === 'tail-job') {
-    const jobId = target.getAttribute('data-job') || '';
-    const res = await callTool('octopus_app_job_action', { job_id: jobId, action: 'tail' });
-    if (res?.structuredContent?.log_output !== undefined) {
-      state.logTitle = jobId;
-      state.logText = res.structuredContent.log_output || '(空日志)';
-      render();
-    }
-  } else if (action === 'stop-job') {
-    const jobId = target.getAttribute('data-job') || '';
-    await callTool('octopus_app_job_action', { job_id: jobId, action: 'stop' });
-  } else if (action === 'close-log') {
-    state.logText = '';
+  } else if (action === 'pause-monitor') {
+    feed.paused = !feed.paused;
+    feed.refresh();
     render();
+  } else if (action === 'refresh-monitor') {
+    feed.refresh(true);
+  } else if (action === 'show-history') {
+    feed.showHistory = !feed.showHistory;
+    render();
+  } else if (action === 'tail-job') {
+    const id = target.getAttribute('data-job') || '';
+    feed.logId = feed.logId === id ? '' : id;
+    feed.logText = '';
+    feed.logError = false;
+    render();
+    feed.refresh(true);
+  } else if (action === 'stop-job' || action === 'cancel-stop') {
+    feed.confirmStop = action === 'stop-job' ? target.getAttribute('data-job') || '' : '';
+    render();
+  } else if (action === 'confirm-stop') {
+    const id = target.getAttribute('data-job');
+    if (!id || id !== feed.confirmStop || state.loading) return;
+    feed.confirmStop = '';
+    feed.invalidate();
+    await callTool('octopus_app_job_action', { job_id: id, action: 'stop' });
+    feed.refresh();
   } else if (action === 'export-csv') {
     const res = await callTool('octopus_app_export_cost', { fmt: 'csv' });
     if (res?.structuredContent?.report) {
@@ -2257,6 +2274,7 @@ document.addEventListener('click', async (ev) => {
 
 // Register MCP App lifecycle handlers BEFORE connect()
 app.ontoolinput = () => {
+  feed.invalidate();
   state.loading = true;
   render();
 };
@@ -2267,6 +2285,7 @@ app.ontoolresult = (result: any) => {
     mergePayload(result.structuredContent);
   }
   render();
+  feed.refresh();
 };
 
 app.onhostcontextchanged = (ctx: any) => {
@@ -2297,9 +2316,12 @@ async function boot() {
     render();
     // Eagerly fetch initial snapshot when opened via aux_pane "+" or global sidebar
     if (!state.data.nodes.length && !state.data.providers.length && !Object.keys(state.data.catalog).length) {
-      await callTool('octopus_app_refresh', { probe: false });
+      await callTool('octopus_app_refresh', { probe: false, refresh_jobs: false });
     }
+    connected = true;
+    feed.refresh();
   } catch {
+    state.statusMsg = 'Error: 无法连接 Octopus 服务，请重新打开面板。';
     render();
   }
 }
