@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 import { JobFeed, renderMonitor, icon } from './monitor';
+import { inspectChart, rememberChart, restoreChart } from './metrics';
 import { createJobDraft, renderNewJob, jobArgs, type JobDraft } from './new-job';
 
 type TabKey = 'new-node' | 'new-job' | 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage';
@@ -310,7 +311,7 @@ const feed = new JobFeed(
   () => connected && !document.hidden && state.tab === 'jobs' && !state.loading,
   async logId => {
     const res = await app.callServerTool({
-      name: 'octopus_app_monitor', arguments: logId ? { log_job_id: logId } : {},
+      name: 'octopus_app_monitor', arguments: { include_metrics: true, ...(logId ? { log_job_id: logId } : {}) },
     });
     if (res.isError) throw new Error();
     return res.structuredContent;
@@ -1097,7 +1098,7 @@ function renderNodesTab(): string {
     );
   }
 
-  const activeNodeIds = new Set(
+  const activeNodeIds = new Set<string>(
     (state.data.cost?.sessions || [])
       .filter((s: any) => s.state === 'active')
       .map((s: any) => s.node_id)
@@ -1811,6 +1812,7 @@ function render() {
   const scrollTop = currentLog?.scrollTop || 0;
   const follow = !currentLog || currentLog.scrollHeight - scrollTop - currentLog.clientHeight < 12;
   const focused = document.activeElement;
+  const chartPosition = rememberChart(focused);
   const focusedAction = focused?.getAttribute('data-action');
   const focusedJob = focused?.getAttribute('data-job');
 
@@ -1833,13 +1835,14 @@ function render() {
     ${renderAlerts()}
     ${tabBody}
   `;
-  const log = root.querySelector?.('#task-log');
+  const log = root.querySelector?.<HTMLElement>('#task-log');
   if (log) log.scrollTop = follow ? log.scrollHeight : scrollTop;
   if (focusedAction) {
     Array.from(root.querySelectorAll('button')).find(button =>
       button.dataset.action === focusedAction && button.getAttribute('data-job') === focusedJob
     )?.focus({ preventScroll: true });
   } else if (focused === currentLog) log?.focus({ preventScroll: true });
+  else if (chartPosition) restoreChart(root, chartPosition);
 }
 
 function syncFieldChange(el: HTMLElement) {
@@ -1935,6 +1938,10 @@ document.addEventListener('change', (ev) => {
     render();
   }
 });
+
+for (const event of ['pointermove', 'pointerdown', 'pointerout', 'focusout', 'keydown'] as const) {
+  document.addEventListener(event, inspectChart);
+}
 
 document.addEventListener('click', async (ev) => {
   const target = (ev.target as HTMLElement)?.closest('button');
@@ -2207,6 +2214,9 @@ document.addEventListener('click', async (ev) => {
       role: 'user',
       content: [{ type: 'text', text: `请探测 Octopus 节点 ${nodeId} 的空闲 GPU 状态，并准备在该节点上同步代码并启动后台训练任务。` }],
     });
+  } else if (action.startsWith('plot:') || action.startsWith('device:') || action === 'devices-all') {
+    feed.metrics.choose(target.getAttribute('data-job') || '', action);
+    render();
   } else if (action === 'pause-monitor') {
     feed.paused = !feed.paused;
     feed.refresh();

@@ -102,8 +102,16 @@ Open **Octopus Compute** from the Side Pane `+` menu or invoke `octopus_dashboar
 Octopus opens on **任务**. The first view uses the saved job list while status checks run. Active and unreachable jobs appear above the three most recent finished jobs. Expand the history for older runs.
 
 - While the monitor is visible it checks running and unknown detached jobs every 10 seconds after the previous update. An open log follows the last 80 lines. Pause updates with **暂停** or switch views. Returning to the monitor resumes automatic updates unless paused.
-- If a node is unreachable, its job remains visible with an unknown status. A failed refresh keeps the last snapshot and retries after 20 seconds. These checks are independent of GPU probing and shutdown.
+- If a node is unreachable, its job remains visible with an unknown status. A failed refresh keeps the last snapshot and retries after 20 seconds. Reading metrics never runs idle or shutdown actions.
 - **新建任务** opens a separate form for a direct SSH node. Choose a node, enter a command, optionally select GPU IDs, then select **立即运行** to launch a remote job and return to monitoring. **新建节点** opens a separate setup page and preserves the task draft. Slurm submissions and queue queries continue to use the Slurm tools.
+
+### Live metrics for direct SSH jobs
+
+Switch between **利用率**, **显存**, **Loss** and **费用** to inspect the last ten minutes of samples collected in the open panel. Select a GPU row to isolate its curve and select it again to restore all cards. Hover, tap or use the arrow keys on a plot to inspect a sample. Gaps indicate missing data or a pause. Closing the panel clears its history.
+
+- Octopus runs one read-only `nvidia-smi` query per active node per poll over SSH. Utilization and memory describe the whole physical GPU, including other processes. Jobs without an explicit GPU list show every visible card on the node. No additional port or daemon is required.
+- The server reads up to 80 lines and 64 KiB from each active job's stdout. It recognizes common step, epoch, tqdm and loss fields. For predictable results, periodically print a flushed line such as `{"step": 6060, "total_steps": 10000, "loss": 0.5476}` from rank zero. Unknown totals and unavailable readings stay blank. Only the log you open is sent to the panel.
+- Costs use local billing sessions during the run. Shared or unassigned sessions show the node's charges for that interval (**节点同期费用**). When no session covers the job, a configured rate and known billable quantity may provide an estimate (**预估费用**). Check the provider invoice for actual charges.
 
 ## Shutdown and billing
 

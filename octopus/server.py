@@ -16,6 +16,7 @@ from mcp.types import CallToolResult, TextContent
 
 from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer
 from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
+from octopus.job_metrics import job_samples, query_cards
 from octopus.jobs import JobManager
 from octopus.lifecycle import LifecycleManager
 from octopus.models import (
@@ -1098,8 +1099,10 @@ def create_octopus_server(
         return CallToolResult(content=[], _meta={"octopus/bridgeToken": ctx.bridge.token})
 
     @mcp.tool(meta=APP_ONLY_META)
-    async def octopus_app_monitor(log_job_id: str | None = None) -> CallToolResult:
-        """Poll unfinished jobs and optionally tail one log without probing GPUs or running lifecycle actions."""
+    async def octopus_app_monitor(
+        log_job_id: str | None = None, include_metrics: bool = False,
+    ) -> CallToolResult:
+        """Poll unfinished jobs and optionally read card and training metrics without lifecycle actions."""
         nodes = {node.node_id: node for node in ctx.registry.list_nodes()}
         limit = asyncio.Semaphore(8)
 
@@ -1114,24 +1117,44 @@ def create_octopus_server(
             except (KeyError, OSError, RuntimeError, ValueError):
                 return job.job_id
 
-        async def logs() -> dict[str, Any]:
-            if not log_job_id:
-                return {}
+        async def tail(job_id: str) -> str | None:
             try:
-                job = ctx.jobs.get_job(log_job_id)
-                output = await ctx.jobs.tail_logs(job.job_id, nodes[job.node_id], monitor_ssh, lines=80)
-                return {"log_job_id": job.job_id, "log_output": output}
+                job = ctx.jobs.get_job(job_id)
+                return await ctx.jobs.tail_logs(
+                    job_id, nodes[job.node_id], monitor_ssh, lines=80,
+                    max_bytes=65536 if include_metrics else None,
+                )
             except (KeyError, OSError, RuntimeError, ValueError):
-                return {"log_job_id": log_job_id, "log_error": "暂时无法读取任务日志"}
+                return None
 
         active = [j for j in ctx.jobs.list_jobs() if j.status in ("running", "unknown")]
-        checked, log_data = await asyncio.gather(asyncio.gather(*(check(j) for j in active)), logs())
-        return _tool_result("Job monitor", {
-            "jobs": [j.to_dict() for j in ctx.jobs.list_jobs()],
-            "checked_at": time.time(),
+        log_ids = [j.job_id for j in active] if include_metrics else []
+        if log_job_id and log_job_id not in log_ids:
+            log_ids.append(log_job_id)
+        node_ids = sorted({j.node_id for j in active if j.node_id in nodes}) if include_metrics else []
+        checked, tails, devices = await asyncio.gather(
+            asyncio.gather(*(check(j) for j in active)),
+            asyncio.gather(*(tail(jid) for jid in log_ids)),
+            asyncio.gather(*(query_cards(nodes[nid], monitor_ssh) for nid in node_ids)),
+        )
+        logs = dict(zip(log_ids, tails))
+        jobs = ctx.jobs.list_jobs()
+        now = time.time()
+        data = {
+            "jobs": [j.to_dict() for j in jobs],
+            "checked_at": now,
             "unavailable_job_ids": [jid for jid in checked if jid],
-            **log_data,
-        })
+        }
+        if include_metrics:
+            data["metrics"] = job_samples(active, jobs, nodes, dict(zip(node_ids, devices)), logs, ctx.ledger, now)
+        # Training scalars can use the other tails, but only the selected log leaves the server.
+        if log_job_id:
+            data["log_job_id"] = log_job_id
+            if logs[log_job_id] is None:
+                data["log_error"] = "暂时无法读取任务日志"
+            else:
+                data["log_output"] = logs[log_job_id]
+        return _tool_result("Job monitor", data)
 
     @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_launch_job(
