@@ -460,14 +460,23 @@ class JobManager:
         node: ComputeNode,
         runner: Any,
         lines: int = 80,
+        *,
+        max_bytes: int | None = None,
     ) -> str:
         job = self.get_job(job_id)
         jid = _validate_job_id(job.job_id)
         n = max(1, int(lines))
-        cmd = f'tail -n {n} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null'
+        # Progress bars can write megabytes of carriage returns without a newline.
+        # For recurring reads bound the SSH transfer before filtering by line.
+        limit = f"-n {n}" if max_bytes is None else f"-c {max(1, int(max_bytes))}"
+        cmd = f'tail {limit} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null'
         res = await _invoke_runner(runner, node, cmd)
         if res.exit_code != 0 or res.timed_out:
             raise RuntimeError("Job log unavailable")
+        if max_bytes is not None:
+            text = res.stdout
+            trailing = text.endswith("\n")
+            return "\n".join(text.removesuffix("\n").split("\n")[-n:]) + ("\n" if trailing else "")
         return res.stdout
 
     async def stop_job(

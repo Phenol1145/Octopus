@@ -1,5 +1,8 @@
+import { MetricBuffer, renderMetrics } from './metrics';
+
 /** Poll only while the monitor is visible. Never let an old response overwrite a new action. */
 export class JobFeed {
+  metrics = new MetricBuffer();
   paused = false;
   failed = false;
   checkedAt = 0;
@@ -43,6 +46,7 @@ export class JobFeed {
       const data = await this.request(this.logId);
       if (!Array.isArray(data?.jobs)) throw new Error('Missing job list');
       if (version !== this.version || !this.visible()) return;
+      this.metrics.record(data);
       jobs = data.jobs;
       this.failed = false;
       this.checkedAt = Number(data.checked_at) || Date.now() / 1000;
@@ -131,6 +135,7 @@ export function renderMonitor(jobs: Job[], feed: JobFeed, esc: (x: unknown) => s
         <span class="duration" title="运行时长">${icon('clock')}${elapsed}</span>
       </div>
       ${offline ? '<p class="task-note">暂时无法确认任务状态，将在下次更新时重试。</p>' : ''}
+      ${isActive(j) ? renderMetrics(j, feed.metrics, esc) : ''}
       <div class="task-line task-footer">
         <span class="task-project">${esc(context || j.job_id)}${j.auto_shutdown && running ? ' · 完成后请求关机' : ''}</span>
         <button class="ghost" data-action="tail-job" data-job="${id}" aria-expanded="${open}">${icon('terminal')}${open ? '收起日志' : '日志'}</button>

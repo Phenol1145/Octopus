@@ -225,3 +225,60 @@ test('a task draft survives adding a node and submission goes back to monitoring
   assert.doesNotMatch(ui.html(), /data-job-field/);
   assert.equal(ui.timers.size, 1);
 });
+
+function jobSample(at, gpus, training = {}, cost = null) {
+  return { structuredContent: {
+    jobs: [running], checked_at: at,
+    metrics: { t1: { gpus, training, cost } },
+  } };
+}
+const gpu = (index, utilization, used = 16384) => ({
+  index, uuid: 'device-' + index, name: 'A100', utilization_gpu_pct: utilization,
+  memory_used_mib: used, memory_total_mib: 81920,
+});
+
+test('monitor requests metrics even when logs are closed and shows every assigned GPU', async () => {
+  let request;
+  const ui = await dashboard(({name, arguments: args}) => {
+    if (name === 'octopus_app_monitor') request = args;
+    return jobSample(1731160030, [gpu(2, 3),gpu(0, 97, 20480)],
+      { loss: 0.00897, step: 15, total_steps: 20, progress_pct: 75 },
+      { currency: 'CNY', scope: 'job', amount: 12.345 });
+  });
+  assert.equal(request.include_metrics, true);
+  assert.equal(request.log_job_id, undefined);
+  const view = ui.html();
+  assert.match(view, /GPU 0[\s\S]+97%[\s\S]+20.0\s*\/\s*80[\s\S]+GPU 2[\s\S]+3%[\s\S]+16.0\s*\/\s*80/);
+  assert.match(view, /0\.00897/);
+  assert.match(view, /15\s*\/\s*20/);
+  assert.match(view, /75%/);
+  assert.match(view, /¥12\.35/);
+  assert.doesNotMatch(view, /NaN|Infinity/);
+});
+
+test('node-level costs are labelled and missing training/VRAM never appear as zeros', async () => {
+  const ui = await dashboard(() => jobSample(1731160040, [gpu(0, null, null)],
+    { step: 53, loss: null }, {currency: 'USD', amount: 6.5, scope: 'node'}));
+  assert.match(ui.html(), /节点同期/);
+  assert.match(ui.html(), /\$6\.50/);
+  assert.match(ui.html(), /53 步/);
+  assert.doesNotMatch(ui.html(), /0\.0\s*\/\s*80|0%|NaN|undefined/);
+});
+
+test('metric controls select loss, cost, memory and individual device curves without polling', async () => {
+  let calls = 0;
+  const ui = await dashboard(() => jobSample(1731160100 + 10 * ++calls, [gpu(0, 95), gpu(2, 12)],
+    {loss: 2/calls}, {currency:'USD', amount: calls/2, scope:'estimate'}));
+  await ui.tick();
+  const before = calls;
+  assert.equal((ui.html().match(/class="trace-line"/g) || []).length, 2);
+  await ui.action('device:2', 't1');
+  assert.equal((ui.html().match(/class="trace-line"/g) || []).length, 1);
+  await ui.action('plot:memory', 't1');
+  assert.match(ui.html(), /aria-label="显存占用曲线/);
+  await ui.action('plot:loss', 't1');
+  assert.match(ui.html(), /aria-label="Loss 曲线/);
+  await ui.action('plot:cost', 't1');
+  assert.match(ui.html(), /aria-label="费用曲线/);
+  assert.equal(calls, before);
+});
