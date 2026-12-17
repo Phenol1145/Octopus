@@ -3,7 +3,7 @@
  *
  * 1. Manages 127.0.0.1 Bridge Port + Pairing Token and displays live Fleet Burn Rate.
  * 2. Scans ANY active browser tab on-demand via chrome.scripting.executeScript.
- * 3. Displays registered Octopus nodes with one-click "停止计费" controls.
+ * 3. Displays registered Octopus nodes with one-click "停止本地记账" controls.
  */
 
 import {
@@ -200,7 +200,7 @@ function renderRegisteredNodes(normalized) {
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.className = "btn-stop";
-      stopBtn.textContent = isBilling ? "停止计费" : "已停计费";
+      stopBtn.textContent = isBilling ? "停止本地记账" : "已停止记账";
       stopBtn.disabled = !isBilling;
       stopBtn.addEventListener("click", async () => {
         stopBtn.disabled = true;
@@ -211,12 +211,12 @@ function renderRegisteredNodes(normalized) {
           session_id: activeSess?.session_id,
         });
         if (res.ok) {
-          showBanner("ok", `⏹ 已停止节点 ${nodeId} 的计费会话`);
+          showBanner("ok", `⏹ 已停止节点 ${nodeId} 的本地记账，云端实例仍需单独关闭`);
           await refreshStatus();
         } else {
           stopBtn.disabled = false;
-          stopBtn.textContent = "停止计费";
-          showBanner("err", `停止计费失败: ${res.error || "未知错误"}`);
+          stopBtn.textContent = "停止本地记账";
+          showBanner("err", `停止本地记账失败: ${res.error || "未知错误"}`);
         }
       });
 
@@ -499,7 +499,7 @@ async function handleEnrollSubmit() {
     pwdEl.value = "";
     document.getElementById("f-node-id").value = payload.node_id;
     const pwdMsg = hadPwd ? "密码已安全存入本机 ~/.env" : "密钥认证已绑定";
-    const billMsg = startBilling ? "计费已开启" : "计费待命";
+    const billMsg = startBilling ? "本地记账已开启" : "计费待命";
     showBanner("ok", `✅ 已同步至 Antigravity Octopus！${pwdMsg}，${billMsg}`);
     await refreshStatus();
   } else {

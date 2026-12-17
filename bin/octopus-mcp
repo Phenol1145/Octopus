@@ -9,12 +9,13 @@ export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 # Select Python 3.11+ interpreter with the `mcp` SDK installed
 for candidate in \
+  "${PLUGIN_ROOT}/.venv/bin/python" \
   "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3" \
   "$(command -v python3 2>/dev/null || true)" \
   "/opt/homebrew/bin/python3" \
   "/usr/local/bin/python3"; do
   if [[ -n "${candidate}" && -x "${candidate}" ]]; then
-    if "${candidate}" -c "import mcp.server.fastmcp" >/dev/null 2>&1; then
+    if "${candidate}" -c "import sys, mcp.server.fastmcp; sys.exit(sys.version_info < (3, 11))" >/dev/null 2>&1; then
       exec "${candidate}" -m octopus.server "$@"
     fi
   fi

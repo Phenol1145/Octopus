@@ -147,10 +147,10 @@ class BridgeServer:
         return f"http://127.0.0.1:{self.port}"
 
     def info(self) -> dict[str, Any]:
+        """Public connection status, also included in model-visible tool results."""
         return {
             "url": self.url,
             "port": self.port,
-            "token": self.token,
             "running": self.running or self.running_externally,
         }
 

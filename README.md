@@ -7,7 +7,7 @@
 **Multi-Tentacle SSH Cloud Compute, GPU Telemetry, Slurm, Cloud-Drive & Cost Accounting Plugin for Antigravity**
 
 [![version](https://img.shields.io/badge/version-0.2.0-0ea5e9)](pyproject.toml)
-[![tests](https://img.shields.io/badge/tests-119%20passed-10b981)](tests/)
+[![Octopus tests](https://github.com/Phenol1145/Octopus/actions/workflows/test.yml/badge.svg)](https://github.com/Phenol1145/Octopus/actions/workflows/test.yml)
 [![python](https://img.shields.io/badge/python-3.11%2B-3b82f6)](pyproject.toml)
 [![mcp-app](https://img.shields.io/badge/MCP%20App-SEP--1865-8b5cf6)](ui/)
 [![chrome-mv3](https://img.shields.io/badge/Browser%20Companion-Manifest%20V3-f59e0b)](browser-extension/)
@@ -56,7 +56,9 @@
 
 ## ✨ Quick Start
 
-### 1. Install the Antigravity Plugin (30 seconds)
+### 1. Install the Antigravity Plugin
+
+Use Python 3.11+ with `venv`, Node.js 22+ and npm. Set `PYTHON` to select a Python interpreter for the first install.
 
 ```bash
 git clone https://github.com/Phenol1145/Octopus.git
@@ -64,14 +66,16 @@ cd Octopus
 ./scripts/install.sh
 ```
 
-`install.sh` links Octopus into `~/.gemini/config/plugins/octopus`. Antigravity discovers it automatically — open the **Octopus Compute** panel from the Side Pane `+` menu or invoke `octopus_dashboard` in chat.
+The installer creates or reuses the checkout’s `.venv`, installs the Python package, checks that the server imports, then runs `npm ci` and builds the dashboard. Only after these steps succeed does it link the checkout at `~/.gemini/config/plugins/octopus`. An existing regular file or directory there is preserved and installation stops. Keep the checkout in place.
+
+Open **Octopus Compute** from the Side Pane `+` menu or invoke `octopus_dashboard`. Before upgrading, review any nodes with `auto_shutdown_on_idle` already enabled. The running MCP server now actively monitors those nodes.
 
 ### 2. Install & Pair the Browser Companion (Chrome / Edge / Arc / Brave)
 
 1. Open `chrome://extensions`, toggle **Developer mode**, click **Load unpacked**, and select [`browser-extension/`](browser-extension/).
-2. Copy your local pairing token from the **Octopus Compute** side-pane (`Slurm / 网盘 / 隧道` -> `显示配对码`) or run:
+2. Copy your local pairing token from the **Octopus Compute** side-pane (`Slurm / 网盘 / 隧道` -> `显示配对码`) or run the CLI locally with the **same data directory** used by the host. Set `PLUGIN_DATA` to that directory first. Keep the code out of chat.
    ```bash
-   ./bin/octopus-mcp --print-bridge-token
+   ./bin/octopus-mcp --data-dir "${PLUGIN_DATA:?Set PLUGIN_DATA to the host data directory}" --print-bridge-token
    ```
 3. Visit your **AutoDL / RunPod / Vast.ai / Featurize** instance console — Octopus automatically highlights detected SSH instances with **`🐙 导入 Octopus`**. Click it to set password, hourly price, budget cap, and start billing **without leaving the webpage**.
 
@@ -92,6 +96,14 @@ cd Octopus
 | **Cost Accounting Ledger** | `octopus_cost_estimate`, `octopus_cost_start`, `octopus_cost_stop`, `octopus_cost_summary`, `octopus_cost_export` | Reference rates for `RTX 4090`, `A100`, `H100`, `H20`, `L40S`, etc.; tracks active vs. idle cost, stopped-storage fees, budget alerts & CSV/JSON export |
 
 ---
+
+## Shutdown and billing
+
+- **Local tracking** estimates cost. Stopping a tracking session leaves the cloud instance running. Check your provider console for actual charges and release status.
+- **Manual shutdown** runs the configured remote command and any local release hook. Failed, timed-out or missing actions leave tracking unchanged. A successful command only confirms that the command returned zero. Use `octopus_cost_stop` for a ledger-only change.
+- **Idle shutdown** is opt-in for direct GPU nodes. The MCP server probes eligible nodes on startup and waits 30 seconds between monitoring cycles. Closing the server stops monitoring. Missing GPU data, a changed GPU set, a gap over two minutes or active Octopus work resets the idle window. Slurm login nodes are excluded. A failed attempt requires attention. Check the provider before retrying. Successful idle shutdown switches to the configured storage rate if one exists.
+- **Post-job shutdown** runs remotely, even if the client disconnects. The finishing job must succeed and request `auto_shutdown`. Unfinished Octopus jobs in the same remote home, pending batch peers and uncertain job records block the command. A detached command cannot update the local ledger while disconnected. Verify release before closing its tracking session.
+- Use automatic shutdown only on dedicated nodes. Other accounts and work started outside Octopus may be invisible. Wait for checkpoint transfers to finish before enabling post-job shutdown.
 
 ## Browser Companion Extension
 
@@ -118,6 +130,7 @@ Octopus/
 │   ├── registry.py              # Atomic nodes.json registry
 │   ├── transport.py             # Async SSH runner, 0700 SSH_ASKPASS, parallel fan-out & tunnels
 │   ├── telemetry.py             # nvidia-smi probe parser, idle GPU picker & lifecycle evaluator
+│   ├── lifecycle.py             # Idle monitoring, guarded shutdown and billing transitions
 │   ├── cost.py                  # GPU price catalog, CNY/USD CostLedger, active/idle split & CSV export
 │   ├── jobs.py                  # Detached tmux/nohup job manager & parallel ablation launcher
 │   ├── slurm.py                 # #SBATCH generator & sinfo/sbatch/squeue/scancel/sacct client
@@ -136,7 +149,7 @@ Octopus/
 │   ├── octopus-compute/SKILL.md
 │   └── octopus-credentials/SKILL.md
 ├── rules/AGENTS.md              # Always-on security, parallelism & cost-hygiene guardrails
-└── tests/                       # 107 Python pytest tests (+ 12 Node tests in browser-extension/tests/)
+└── tests/                       # Python regression tests (Node tests in ui/tests/ and browser-extension/tests/)
 ```
 
 ---
@@ -156,14 +169,15 @@ Octopus/
 ## Development
 
 ```bash
-# Run full Python TDD test suite (107 tests)
-python3 -m pytest -v
+# Prepare a development checkout without linking it to Antigravity
+python3 -m venv .venv
+.venv/bin/python -m pip install -e . pytest
+npm ci --prefix ui --include=dev --ignore-scripts
+npm run build --prefix ui
 
-# Run Browser Companion detector & provider-sync test suite (12 tests)
-node --test browser-extension/tests/detector.test.mjs
-
-# Rebuild single-file MCP App UI (ui/dist/dashboard.html)
-cd ui && npm install && npm run build && cd ..
+# Run the service, dashboard and extension tests
+.venv/bin/python -m pytest -ra
+node --test ui/tests/*.test.mjs browser-extension/tests/*.test.mjs
 
 # Rebuild Browser Companion content script bundle
 node browser-extension/build.mjs

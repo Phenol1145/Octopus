@@ -6,9 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import time
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -17,11 +15,11 @@ from mcp.types import CallToolResult, TextContent
 from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer
 from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
 from octopus.jobs import JobManager
+from octopus.lifecycle import LifecycleManager
 from octopus.models import (
     ComputeNode,
     CostPolicy,
     LifecyclePolicy,
-    NodeTelemetry,
     ProviderProfile,
     SlurmJobSpec,
     StorageProfile,
@@ -36,7 +34,7 @@ from octopus.slurm import SlurmClient
 from octopus.ssh_parser import parse_ssh_command
 from octopus.storage import CloudStorageBridge, StorageRegistry
 from octopus.sync import sync_files
-from octopus.telemetry import evaluate_idle_lifecycle, pick_idle_gpus, probe_fleet, probe_node
+from octopus.telemetry import pick_idle_gpus
 from octopus.transport import SSHTransport
 
 APP_URI = "ui://octopus/dashboard.html"
@@ -85,40 +83,14 @@ class OctopusContext:
         if start_bridge:
             self.bridge.start_in_thread()
 
-        self.latest_telemetry: dict[str, NodeTelemetry] = {}
-        self.idle_since_map: dict[str, float | None] = {}
-        self.last_probe_ts: dict[str, float] = {}
+        self.lifecycle = LifecycleManager(self.registry, self.runner, self.ledger, self.jobs)
+        self.latest_telemetry = self.lifecycle.telemetry
         self.latest_slurm_jobs: list[dict[str, Any]] = []
-
-    def record_probe_and_lifecycle(self, node: ComputeNode, tel: NodeTelemetry) -> dict[str, Any]:
-        now = time.time()
-        prev_ts = self.last_probe_ts.get(node.node_id)
-        self.latest_telemetry[node.node_id] = tel
-        self.last_probe_ts[node.node_id] = now
-
-        eval_res = evaluate_idle_lifecycle(
-            node,
-            tel,
-            idle_since_ts=self.idle_since_map.get(node.node_id),
-            now_ts=now,
-        )
-        self.idle_since_map[node.node_id] = eval_res.get("idle_since")
-
-        if prev_ts is not None and tel.reachable:
-            elapsed = max(0.0, min(1800.0, now - prev_ts))
-            self.ledger.record_telemetry_sample(node.node_id, bool(eval_res["is_idle"]), elapsed)
-        return eval_res
 
     def build_dashboard_state(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         nodes = self.registry.list_nodes()
         providers_list = self.providers.list_providers()
-        idle_alerts = []
-        for n in nodes:
-            tel = self.latest_telemetry.get(n.node_id)
-            if tel is not None:
-                idle_alerts.append(
-                    evaluate_idle_lifecycle(n, tel, idle_since_ts=self.idle_since_map.get(n.node_id))
-                )
+        idle_alerts = [self.lifecycle.alerts[n.node_id] for n in nodes if n.node_id in self.lifecycle.alerts]
         payload: dict[str, Any] = {
             "nodes": [n.to_dict() for n in nodes],
             "providers": [p.to_dict() for p in providers_list],
@@ -174,6 +146,7 @@ def create_octopus_server(
 
     mcp = FastMCP(
         "octopus",
+        lifespan=ctx.lifecycle.lifespan,
         instructions=(
             "Octopus orchestrates remote SSH GPU servers, AutoDL/RunPod/Vast.ai containers, "
             "university Slurm clusters, WebDAV/rclone cloud-drive data staging, detached jobs, "
@@ -198,9 +171,7 @@ def create_octopus_server(
         """Open or refresh the Octopus Cloud Compute & Cost Accounting dashboard in the side pane."""
         nodes = ctx.registry.list_nodes()
         if probe and nodes:
-            tels = await probe_fleet(nodes, ctx.runner)
-            for n, t in zip(nodes, tels):
-                ctx.record_probe_and_lifecycle(n, t)
+            await ctx.lifecycle.probe(nodes)
         state = ctx.build_dashboard_state()
         msg = (
             f"Octopus Dashboard: {len(nodes)} nodes registered, "
@@ -582,16 +553,12 @@ def create_octopus_server(
 
     @mcp.tool()
     def octopus_bridge_info() -> dict[str, Any]:
-        """Return local 127.0.0.1 HTTP bridge URL, port, and token file path for pairing the Octopus Browser Extension."""
-        tok_path = str(ctx.data_dir / "bridge_token")
+        """Return the local browser bridge status and instructions for manual pairing."""
         return {
-            "url": ctx.bridge.url,
-            "port": ctx.bridge.port,
-            "running": ctx.bridge.running or ctx.bridge.running_externally,
-            "token_file": tok_path,
+            **ctx.bridge.info(),
             "instructions": (
-                f"Open Chrome/Edge -> Load Unpacked `browser-extension/` -> "
-                f"Copy the pairing token from `{tok_path}` or the Octopus Side-Pane UI."
+                "Load `browser-extension/` in Chrome/Edge. In the Octopus side pane, "
+                "select 显示配对码 and copy the code directly into the extension."
             ),
         }
 
@@ -613,10 +580,9 @@ def create_octopus_server(
         if not nodes:
             return {"nodes_probed": 0, "results": []}
 
-        tels = await probe_fleet(nodes, ctx.runner)
+        samples = await ctx.lifecycle.probe(nodes)
         results = []
-        for n, tel in zip(nodes, tels):
-            lifecycle_eval = ctx.record_probe_and_lifecycle(n, tel)
+        for n, (tel, lifecycle_eval) in zip(nodes, samples):
             idle_picks = pick_idle_gpus(tel, count=need_gpus, min_free_mib=min_free_mib) if tel.reachable else []
             results.append(
                 {
@@ -635,39 +601,10 @@ def create_octopus_server(
         keep_storage_billing: bool = False,
         execute_remote_shutdown: bool = True,
     ) -> dict[str, Any]:
-        """Stop active compute billing and execute the node's shutdown/release hook to prevent idle GPU charges."""
-        node = ctx.registry.get_node(node_id)
-        closed_or_switched = []
-        if keep_storage_billing and node.cost_policy.stopped_storage_hourly_rate > 0:
-            for s in ctx.ledger.list_sessions(active_only=True):
-                if s.node_id == node_id and s.state == "active":
-                    closed_or_switched.append(ctx.ledger.switch_to_stopped_storage(s.session_id).to_dict())
-        else:
-            closed_or_switched = [s.to_dict() for s in ctx.ledger.stop_session(node_id=node_id)]
-
-        remote_res = None
-        if execute_remote_shutdown and node.lifecycle.shutdown_command:
-            res = await ctx.runner.run(node, node.lifecycle.shutdown_command, timeout=15.0)
-            remote_res = res.to_dict()
-
-        hook_output = None
-        if node.lifecycle.local_release_hook:
-            proc = subprocess.run(
-                node.lifecycle.local_release_hook,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            hook_output = {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
-
-        return {
-            "ok": True,
-            "node_id": node_id,
-            "billing_updates": closed_or_switched,
-            "remote_shutdown": remote_res,
-            "local_release_hook": hook_output,
-        }
+        """Request shutdown/release. Failed or unconfirmed actions leave billing active."""
+        return await ctx.lifecycle.shutdown(
+            ctx.registry.get_node(node_id), keep_storage=keep_storage_billing, remote=execute_remote_shutdown
+        )
 
     # ------------------------------------------------------------------
     # 3. Remote Execution, Multi-Node Parallelism & Tunnels
@@ -687,7 +624,8 @@ def create_octopus_server(
         if target_dir:
             expanded = f"$HOME/{target_dir[2:]}" if target_dir.startswith("~/") else target_dir
             full_cmd = f'mkdir -p "{expanded}" && cd "{expanded}" && {command}'
-        res = await ctx.runner.run(node, full_cmd, timeout=timeout, env=env)
+        with ctx.lifecycle.activity(node_id):
+            res = await ctx.runner.run(node, full_cmd, timeout=timeout, env=env)
         return res.to_dict()
 
     @mcp.tool()
@@ -708,7 +646,8 @@ def create_octopus_server(
             nodes = [ctx.registry.get_node(nid) for nid in node_ids] if node_ids else ctx.registry.list_nodes(role="direct")
             cmd_arg = command
 
-        results = await ctx.runner.run_parallel(nodes, cmd_arg, timeout=timeout, max_concurrency=max_concurrency)
+        with ctx.lifecycle.activity(*(n.node_id for n in nodes)):
+            results = await ctx.runner.run_parallel(nodes, cmd_arg, timeout=timeout, max_concurrency=max_concurrency)
         return {
             "count": len(results),
             "all_succeeded": all(r.exit_code == 0 and not r.timed_out for r in results),
@@ -754,18 +693,19 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Launch a disconnect-safe detached background job (`tmux` with `nohup` fallback) and optionally start GPU cost tracking."""
         node = ctx.registry.get_node(node_id)
-        job = await ctx.jobs.launch_job(
-            node=node,
-            runner=ctx.runner,
-            command=command,
-            name=name or command[:36],
-            workdir=workdir,
-            gpu_indices=gpu_indices,
-            env_vars=env_vars,
-            project=project,
-            experiment=experiment,
-            auto_shutdown=auto_shutdown,
-        )
+        with ctx.lifecycle.activity(node_id):
+            job = await ctx.jobs.launch_job(
+                node=node,
+                runner=ctx.runner,
+                command=command,
+                name=name or command[:36],
+                workdir=workdir,
+                gpu_indices=gpu_indices,
+                env_vars=env_vars,
+                project=project,
+                experiment=experiment,
+                auto_shutdown=auto_shutdown,
+            )
         billing_sess = None
         if start_billing and node.cost_policy.hourly_rate > 0:
             active_for_node = [s for s in ctx.ledger.list_sessions(active_only=True) if s.node_id == node_id]
@@ -806,7 +746,8 @@ def create_octopus_server(
                     "auto_shutdown": bool(item.get("auto_shutdown", False)),
                 }
             )
-        launched = await ctx.jobs.launch_parallel_jobs(targets, ctx.runner)
+        with ctx.lifecycle.activity(*(item["node"].node_id for item in targets)):
+            launched = await ctx.jobs.launch_parallel_jobs(targets, ctx.runner)
         started_sessions = []
         if start_billing:
             active_nodes = {s.node_id for s in ctx.ledger.list_sessions(active_only=True)}
@@ -887,17 +828,18 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Incrementally sync files (`push` local->remote or `pull` remote->local) via rsync over SSH (with tar-over-SSH fallback)."""
         node = ctx.registry.get_node(node_id)
-        return await sync_files(
-            node=node,
-            local_path=local_path,
-            remote_path=remote_path,
-            direction=direction,
-            excludes=excludes,
-            delete=delete,
-            dry_run=dry_run,
-            env_path=ctx.env_path,
-            timeout=timeout,
-        )
+        with ctx.lifecycle.activity(node_id):
+            return await sync_files(
+                node=node,
+                local_path=local_path,
+                remote_path=remote_path,
+                direction=direction,
+                excludes=excludes,
+                delete=delete,
+                dry_run=dry_run,
+                env_path=ctx.env_path,
+                timeout=timeout,
+            )
 
     @mcp.tool()
     def octopus_storage_add(
@@ -956,15 +898,16 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Zero-dependency direct transfer (`upload` node->WebDAV or `download` WebDAV->node) bypassing local laptop bandwidth."""
         node = ctx.registry.get_node(node_id)
-        return await ctx.storage.webdav_transfer(
-            profile_id=profile_id,
-            direction=direction,
-            node_path=node_path,
-            dav_path=dav_path,
-            node=node,
-            runner=ctx.runner,
-            timeout=timeout,
-        )
+        with ctx.lifecycle.activity(node_id):
+            return await ctx.storage.webdav_transfer(
+                profile_id=profile_id,
+                direction=direction,
+                node_path=node_path,
+                dav_path=dav_path,
+                node=node,
+                runner=ctx.runner,
+                timeout=timeout,
+            )
 
     @mcp.tool()
     async def octopus_rclone_transfer(
@@ -979,17 +922,18 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Transfer datasets/checkpoints directly between a remote GPU node and an rclone cloud drive (`upload` or `download`)."""
         node = ctx.registry.get_node(node_id)
-        res = await ctx.storage.rclone_transfer(
-            profile_id=profile_id,
-            direction=direction,
-            node_path=node_path,
-            cloud_path=cloud_path,
-            node=node,
-            runner=ctx.runner,
-            mode=mode,
-            transfers=transfers,
-            timeout=timeout,
-        )
+        with ctx.lifecycle.activity(node_id):
+            res = await ctx.storage.rclone_transfer(
+                profile_id=profile_id,
+                direction=direction,
+                node_path=node_path,
+                cloud_path=cloud_path,
+                node=node,
+                runner=ctx.runner,
+                mode=mode,
+                transfers=transfers,
+                timeout=timeout,
+            )
         return res.to_dict()
 
     # ------------------------------------------------------------------
@@ -1146,12 +1090,15 @@ def create_octopus_server(
     # 8. App-Only Tools Driving Interactive Side-Pane Actions
     # ------------------------------------------------------------------
     @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_reveal_bridge_token() -> CallToolResult:
+        """Reveal the pairing code to the side pane on explicit user request."""
+        return CallToolResult(content=[], _meta={"octopus/bridgeToken": ctx.bridge.token})
+
+    @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_refresh(probe: bool = False) -> CallToolResult:
         nodes = ctx.registry.list_nodes()
         if probe and nodes:
-            tels = await probe_fleet(nodes, ctx.runner)
-            for n, t in zip(nodes, tels):
-                ctx.record_probe_and_lifecycle(n, t)
+            await ctx.lifecycle.probe(nodes)
         for j in ctx.jobs.list_jobs(status="running"):
             try:
                 node = ctx.registry.get_node(j.node_id)
@@ -1163,8 +1110,7 @@ def create_octopus_server(
     @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_probe_node(node_id: str) -> CallToolResult:
         node = ctx.registry.get_node(node_id)
-        tel = await probe_node(node, ctx.runner)
-        ctx.record_probe_and_lifecycle(node, tel)
+        await ctx.lifecycle.probe([node])
         return _tool_result(f"Probed {node_id}", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
@@ -1328,8 +1274,14 @@ def create_octopus_server(
 
     @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_shutdown_node(node_id: str) -> CallToolResult:
-        await octopus_shutdown_node(node_id=node_id)
-        return _tool_result(f"Shutdown {node_id}", ctx.build_dashboard_state())
+        result = await octopus_shutdown_node(node_id=node_id)
+        state = ctx.build_dashboard_state()
+        if not result["ok"]:
+            return CallToolResult(
+                isError=True, structuredContent=state,
+                content=[TextContent(type="text", text=f"{node_id} 关机未确认，请检查云平台。{result['error']}")],
+            )
+        return _tool_result(f"{node_id} 关机命令执行成功，请在云平台确认是否已停止扣费。", state)
 
     @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_job_action(job_id: str, action: str) -> CallToolResult:
