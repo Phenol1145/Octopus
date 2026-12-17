@@ -171,6 +171,8 @@ class SSHTransport:
         data_dir: str | Path,
         env_path: str | Path = "~/.env",
         subprocess_runner: Any = None,
+        *,
+        require_known_hosts: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +185,7 @@ class SSHTransport:
         self.tunnels_path = self.data_dir / "tunnels.json"
         self.env_path = Path(env_path).expanduser()
         self._subprocess_runner = subprocess_runner
+        self._require_known_hosts = require_known_hosts
         self._lock = threading.RLock()
         self._managed_tunnel_procs: dict[str, Any] = {}
         self._tunnel_askpass_scripts: dict[str, Path] = {}
@@ -196,7 +199,10 @@ class SSHTransport:
         stdin_data: str | None = None,
     ) -> CommandResult:
         remote_cmd = _prepend_remote_env(command, env)
-        argv = build_ssh_argv(node, remote_cmd=remote_cmd, control_dir=str(self.control_dir))
+        argv = build_ssh_argv(
+            node, remote_cmd=remote_cmd, control_dir=str(self.control_dir),
+            require_known_hosts=self._require_known_hosts,
+        )
         stdin_bytes = stdin_data.encode("utf-8") if stdin_data is not None else None
 
         start_ts = time.monotonic()
@@ -369,6 +375,7 @@ class SSHTransport:
             control_dir=str(self.control_dir),
             port_forwards=[(int(local_port), remote_host, int(remote_port))],
             background_no_cmd=True,
+            require_known_hosts=self._require_known_hosts,
         )
 
         proc_env, askpass_script = prepare_askpass_env(node, env_path=self.env_path)

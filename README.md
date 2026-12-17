@@ -113,6 +113,37 @@ Switch between **利用率**, **显存**, **Loss** and **费用** to inspect the
 - The server reads up to 80 lines and 64 KiB from each active job's stdout. It recognizes common step, epoch, tqdm and loss fields. For predictable results, periodically print a flushed line such as `{"step": 6060, "total_steps": 10000, "loss": 0.5476}` from rank zero. Unknown totals and unavailable readings stay blank. Only the log you open is sent to the panel.
 - Costs use local billing sessions during the run. Shared or unassigned sessions show the node's charges for that interval (**节点同期费用**). When no session covers the job, a configured rate and known billable quantity may provide an estimate (**预估费用**). Check the provider invoice for actual charges.
 
+### Manage GPU jobs from ChatGPT
+
+The ChatGPT MCP server lets the model list direct nodes, inspect each GPU, query job status and summarize charges. The read-only dashboard is a separate view of the same data. In local management mode, ChatGPT can also request a training run or stop a specific job. The server does not register arbitrary shell commands, instance provisioning, credential access, raw log downloads or shutdown tools. It never starts the lifecycle manager or the browser bridge.
+
+Build the UI and package the server using Python 3.11+ and Node 22. The zipapp needs the Python environment's MCP dependency. Keep both at stable paths.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+npm ci --prefix ui
+npm run build --prefix ui
+.venv/bin/python scripts/build_chatgpt.py dist/Octopus-ChatGPT.pyz
+codex mcp add octopus -- "$PWD/.venv/bin/python" -I "$PWD/dist/Octopus-ChatGPT.pyz" --data-dir "/absolute/path/to/octopus-data" --manage
+```
+
+Use your existing directory containing `jobs.json` and `nodes.json`. Omit `--manage` to disable writes. To try synthetic four-GPU data without reading local records or contacting nodes, replace both `--data-dir ...` and `--manage` with `--demo`. In [ChatGPT desktop MCP settings](https://learn.chatgpt.com/docs/extend/mcp), restart the server if needed. In a new local conversation try “用 Octopus 列出节点并按卡比较可用显存” or “打开 Octopus 训练监控面板”. Use `codex mcp remove octopus` to unregister it.
+
+| Tool | Scope |
+|---|---|
+| `octopus_list_nodes`, `octopus_cost_summary` | Read the local registry and ledger. Colab compute units (CU) stay separate from currency totals. |
+| `octopus_probe_gpus`, `octopus_job_status` | Query existing direct nodes. Unknown status does not establish availability. |
+| `octopus_launch_job` | Start a Python script already present under the configured working directory. Pass individual arguments and explicit GPU indices. Multiple GPUs use torchrun. Only run trusted scripts and keep secrets out of arguments. |
+| `octopus_stop_job` | Check the job and process identity, request termination and verify status. Stopping a job leaves the instance running. |
+| `octopus_dashboard`, `octopus_monitor_refresh` | Open the read-only widget and refresh it while visible. |
+
+Every launch or stop requests an MCP confirmation form. The operation requires an accepted form with its confirmation field checked. Unsupported clients, cancellations and declines leave the job untouched. ChatGPT receives per-process aliases, configured rates, device measurements, job status, timestamps and cost estimates. Original identifiers, logs, addresses, credentials and saved launch commands stay local. A rate estimate is not a provider invoice.
+
+Ordinary SSH targets require verified host keys. Avoid provisioning hooks in SSH configuration. For Colab, configure `provider=colab` with the existing session name as `ssh_config_alias` and install a Colab CLI supporting `colab ssh -s NAME -- CMD`. The connector uses existing-session command mode only. The usual Colab SSH proxy can allocate a missing runtime even during a status check, so the connector never falls back to it.
+
+Desktop registration uses stdio and is shared with the local Codex host. ChatGPT web requires separate setup. For private read-only testing, `--http` serves Streamable HTTP on `http://127.0.0.1:8787/mcp` and rejects `--manage`. This listener has no application authentication. Use a trusted machine and an access-controlled [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). Never publish this endpoint or the full management server on the public internet.
+
 ## Shutdown and billing
 
 - **Local tracking** estimates cost. Stopping a tracking session leaves the cloud instance running. Check your provider console for actual charges and release status.
