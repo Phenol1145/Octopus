@@ -73,7 +73,7 @@ Open **Octopus Compute** from the Side Pane `+` menu or invoke `octopus_dashboar
 ### 2. Install & Pair the Browser Companion (Chrome / Edge / Arc / Brave)
 
 1. Open `chrome://extensions`, toggle **Developer mode**, click **Load unpacked**, and select [`browser-extension/`](browser-extension/).
-2. Copy your local pairing token from the **Octopus Compute** side-pane (`Slurm / 网盘 / 隧道` -> `显示配对码`) or run the CLI locally with the **same data directory** used by the host. Set `PLUGIN_DATA` to that directory first. Keep the code out of chat.
+2. Copy your local pairing token from the **Octopus Compute** side-pane (`工具` → `显示配对码`) or run the CLI locally with the **same data directory** used by the host. Set `PLUGIN_DATA` to that directory first. Keep the code out of chat.
    ```bash
    ./bin/octopus-mcp --data-dir "${PLUGIN_DATA:?Set PLUGIN_DATA to the host data directory}" --print-bridge-token
    ```
@@ -96,6 +96,14 @@ Open **Octopus Compute** from the Side Pane `+` menu or invoke `octopus_dashboar
 | **Cost Accounting Ledger** | `octopus_cost_estimate`, `octopus_cost_start`, `octopus_cost_stop`, `octopus_cost_summary`, `octopus_cost_export` | Reference rates for `RTX 4090`, `A100`, `H100`, `H20`, `L40S`, etc.; tracks active vs. idle cost, stopped-storage fees, budget alerts & CSV/JSON export |
 
 ---
+
+## Monitor training jobs
+
+Octopus opens on **任务**. The first view uses the saved job list while status checks run. Active and unreachable jobs appear above the three most recent finished jobs. Expand the history for older runs.
+
+- While the monitor is visible it checks running and unknown detached jobs every 10 seconds after the previous update. An open log follows the last 80 lines. Pause updates with **暂停** or switch views. Returning to the monitor resumes automatic updates unless paused.
+- If a node is unreachable, its job remains visible with an unknown status. A failed refresh keeps the last snapshot and retries after 20 seconds. These checks are independent of GPU probing and shutdown.
+- **新建任务** opens a separate form for a direct SSH node. Choose a node, enter a command, optionally select GPU IDs, then select **立即运行** to launch a remote job and return to monitoring. **新建节点** opens a separate setup page and preserves the task draft. Slurm submissions and queue queries continue to use the Slurm tools.
 
 ## Shutdown and billing
 

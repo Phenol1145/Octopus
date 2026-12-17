@@ -396,16 +396,19 @@ class JobManager:
         probe_cmd = "\n".join(
             [
                 f'_dir="$HOME/.octopus/jobs/{jid}"',
-                '_ec=""',
-                'if [ -f "$_dir/exit_code" ]; then _ec=$(cat "$_dir/exit_code" 2>/dev/null | tr -d \'[:space:]\'); fi',
-                '_fin=""',
-                'if [ -f "$_dir/finished_at" ]; then _fin=$(cat "$_dir/finished_at" 2>/dev/null | tr -d \'[:space:]\'); fi',
+                '[ -d "$_dir" ] && [ -x "$_dir" ] || exit 1',
                 "_alive=0",
                 f'if command -v tmux >/dev/null 2>&1 && tmux has-session -t "{tmux_sess}" 2>/dev/null; then _alive=1; fi',
                 '_pid=""',
                 'if [ -f "$_dir/pid" ]; then _pid=$(cat "$_dir/pid" 2>/dev/null | tr -d \'[:space:]\'); fi',
                 f'if [ -z "$_pid" ]; then _pid="{fallback_pid}"; fi',
                 'if [ "$_alive" -eq 0 ] && [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then _alive=1; fi',
+                # Read terminal markers after checking liveness to catch a job that just exited.
+                '_ec=""',
+                'if [ -f "$_dir/exit_code" ]; then _ec=$(cat "$_dir/exit_code" 2>/dev/null | tr -d \'[:space:]\'); fi',
+                '_fin=""',
+                'if [ -f "$_dir/finished_at" ]; then _fin=$(cat "$_dir/finished_at" 2>/dev/null | tr -d \'[:space:]\'); fi',
+                'if [ "$_alive" -eq 0 ] && [ -z "$_pid" ] && [ -z "$_ec" ]; then exit 1; fi',
                 'echo "EXIT_CODE=$_ec"',
                 'echo "FINISHED_AT=$_fin"',
                 'echo "ALIVE=$_alive"',
@@ -415,16 +418,9 @@ class JobManager:
         res = await _invoke_runner(runner, node, probe_cmd)
         kv = _parse_kv_lines(res.stdout)
 
-        if res.exit_code != 0 and "ALIVE" not in kv and "EXIT_CODE" not in kv:
-            with self._lock:
-                if job.status not in {"succeeded", "failed", "stopped"}:
-                    job.status = "unknown"
-                    self._save()
-            return job
-
         raw_ec = kv.get("EXIT_CODE", "")
         raw_fin = kv.get("FINISHED_AT", "")
-        raw_alive = kv.get("ALIVE", "0")
+        raw_alive = kv.get("ALIVE")
 
         parsed_fin: float | None = None
         if raw_fin:
@@ -434,13 +430,17 @@ class JobManager:
                 parsed_fin = None
 
         parsed_ec: int | None = None
-        if raw_ec and (raw_ec.isdigit() or (raw_ec.startswith("-") and raw_ec[1:].isdigit())):
+        if re.fullmatch(r"[0-9]{1,3}", raw_ec) and int(raw_ec) <= 255:
             parsed_ec = int(raw_ec)
 
         with self._lock:
-            if job.status == "stopped":
-                if job.finished_at is None:
-                    job.finished_at = parsed_fin or time.time()
+            # A delayed poll must not overwrite a stop or another confirmed terminal result.
+            if job.status not in ("running", "unknown"):
+                return job
+            previous = job.status
+            if (res.exit_code != 0 or res.timed_out or raw_alive not in ("0", "1")
+                    or "EXIT_CODE" not in kv or (raw_ec and parsed_ec is None)):
+                job.status = "unknown"
             elif parsed_ec is not None:
                 job.exit_code = parsed_ec
                 job.status = "succeeded" if parsed_ec == 0 else "failed"
@@ -450,7 +450,8 @@ class JobManager:
             else:
                 job.status = "stopped"
                 job.finished_at = parsed_fin or job.finished_at or time.time()
-            self._save()
+            if job.status != previous:
+                self._save()
         return job
 
     async def tail_logs(
@@ -463,8 +464,10 @@ class JobManager:
         job = self.get_job(job_id)
         jid = _validate_job_id(job.job_id)
         n = max(1, int(lines))
-        cmd = f'tail -n {n} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null || true'
+        cmd = f'tail -n {n} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null'
         res = await _invoke_runner(runner, node, cmd)
+        if res.exit_code != 0 or res.timed_out:
+            raise RuntimeError("Job log unavailable")
         return res.stdout
 
     async def stop_job(
@@ -474,6 +477,8 @@ class JobManager:
         runner: Any,
     ) -> RemoteJob:
         job = self.get_job(job_id)
+        if job.status not in ("running", "unknown"):
+            return job
         jid = _validate_job_id(job.job_id)
         tmux_sess = job.tmux_session or f"oct_{jid}"
         fallback_pid = str(job.pid) if job.pid is not None else ""
@@ -481,6 +486,8 @@ class JobManager:
         stop_cmd = "\n".join(
             [
                 f'_dir="$HOME/.octopus/jobs/{jid}"',
+                '[ -d "$_dir" ] || exit 1',
+                '[ ! -f "$_dir/exit_code" ] || exit 0',
                 "if command -v tmux >/dev/null 2>&1; then",
                 f'  tmux kill-session -t "{tmux_sess}" 2>/dev/null || true',
                 "fi",
@@ -500,13 +507,14 @@ class JobManager:
                 "fi",
             ]
         )
-        await _invoke_runner(runner, node, stop_cmd)
-
-        with self._lock:
-            job.status = "stopped"
-            job.finished_at = time.time()
-            self._save()
-        return job
+        result = await _invoke_runner(runner, node, stop_cmd)
+        if result.exit_code != 0 or result.timed_out:
+            raise RuntimeError("终止请求未确认，请检查节点连接。")
+        # A successful SSH exit does not imply that the job actually stopped.
+        updated = await self.refresh_job(job_id, node, runner)
+        if updated.status in ("running", "unknown"):
+            raise RuntimeError("尚未确认任务已停止，将继续监控。")
+        return updated
 
     def list_jobs(
         self,

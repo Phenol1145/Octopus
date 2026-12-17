@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -21,6 +23,7 @@ from octopus.models import (
     CostPolicy,
     LifecyclePolicy,
     ProviderProfile,
+    RemoteJob,
     SlurmJobSpec,
     StorageProfile,
 )
@@ -1095,16 +1098,77 @@ def create_octopus_server(
         return CallToolResult(content=[], _meta={"octopus/bridgeToken": ctx.bridge.token})
 
     @mcp.tool(meta=APP_ONLY_META)
-    async def octopus_app_refresh(probe: bool = False) -> CallToolResult:
-        nodes = ctx.registry.list_nodes()
-        if probe and nodes:
-            await ctx.lifecycle.probe(nodes)
-        for j in ctx.jobs.list_jobs(status="running"):
+    async def octopus_app_monitor(log_job_id: str | None = None) -> CallToolResult:
+        """Poll unfinished jobs and optionally tail one log without probing GPUs or running lifecycle actions."""
+        nodes = {node.node_id: node for node in ctx.registry.list_nodes()}
+        limit = asyncio.Semaphore(8)
+
+        async def monitor_ssh(node: ComputeNode, command: str):
+            async with limit:
+                return await ctx.runner.run(node, command, timeout=5.0)
+
+        async def check(job: RemoteJob) -> str | None:
             try:
-                node = ctx.registry.get_node(j.node_id)
-                await ctx.jobs.refresh_job(j.job_id, node, ctx.runner)
-            except Exception:
-                pass
+                current = await ctx.jobs.refresh_job(job.job_id, nodes[job.node_id], monitor_ssh)
+                return job.job_id if current.status == "unknown" else None
+            except (KeyError, OSError, RuntimeError, ValueError):
+                return job.job_id
+
+        async def logs() -> dict[str, Any]:
+            if not log_job_id:
+                return {}
+            try:
+                job = ctx.jobs.get_job(log_job_id)
+                output = await ctx.jobs.tail_logs(job.job_id, nodes[job.node_id], monitor_ssh, lines=80)
+                return {"log_job_id": job.job_id, "log_output": output}
+            except (KeyError, OSError, RuntimeError, ValueError):
+                return {"log_job_id": log_job_id, "log_error": "暂时无法读取任务日志"}
+
+        active = [j for j in ctx.jobs.list_jobs() if j.status in ("running", "unknown")]
+        checked, log_data = await asyncio.gather(asyncio.gather(*(check(j) for j in active)), logs())
+        return _tool_result("Job monitor", {
+            "jobs": [j.to_dict() for j in ctx.jobs.list_jobs()],
+            "checked_at": time.time(),
+            "unavailable_job_ids": [jid for jid in checked if jid],
+            **log_data,
+        })
+
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_launch_job(
+        node_id: str,
+        command: str,
+        name: str = "",
+        project: str = "default",
+        gpu_indices: list[int] | None = None,
+        workdir: str | None = None,
+        start_billing: bool = True,
+    ) -> CallToolResult:
+        """Submit a detached task on a direct SSH node and return its dashboard entry."""
+        def reject(message: str) -> CallToolResult:
+            return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+
+        try:
+            node = ctx.registry.get_node(node_id)
+        except KeyError:
+            return reject("节点不存在，请重新选择。")
+        if node.role != "direct" or node.provider == "slurm":
+            return reject("请选择直连节点，Slurm 集群请使用作业调度。")
+        if not command.strip():
+            return reject("请输入运行命令。")
+        if gpu_indices and (min(gpu_indices) < 0 or len(gpu_indices) != len(set(gpu_indices))):
+            return reject("GPU 编号必须是互不重复的非负整数。")
+        result = await octopus_launch_job(
+            node_id=node_id, command=command, name=name.strip(), project=project.strip() or "default",
+            gpu_indices=gpu_indices, workdir=(workdir or "").strip() or None, start_billing=start_billing,
+        )
+        return _tool_result("Job launched", ctx.build_dashboard_state({"launched_job_id": result["job"]["job_id"]}))
+
+    @mcp.tool(meta=APP_ONLY_META)
+    async def octopus_app_refresh(probe: bool = False, refresh_jobs: bool = True) -> CallToolResult:
+        if probe:
+            await ctx.lifecycle.probe(ctx.registry.list_nodes())
+        if refresh_jobs:
+            await octopus_app_monitor()
         return _tool_result("Refreshed", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
