@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "policy": "Every release or feature milestone update MUST append at least one new test unit module (>= 2 test cases) to EACH of the 3 groups: functional, performance, and security.",
+  "generations": [
+    {
+      "version": "0.1.0",
+      "summary": "Initial Octopus SSH transport, telemetry, jobs/Slurm, WebDAV/rclone storage, and cost accounting core",
+      "unit_groups": {
+        "functional": [
+          "tests/functional/test_models.py",
+          "tests/functional/test_ssh_and_transport.py",
+          "tests/functional/test_telemetry.py",
+          "tests/functional/test_jobs_and_slurm.py",
+          "tests/functional/test_sync_and_storage.py",
+          "tests/functional/test_cost.py",
+          "tests/functional/test_server_mcp.py"
+        ],
+        "performance": [
+          "tests/performance/test_perf_v0_1_core_throughput.py"
+        ],
+        "security": [
+          "tests/security/test_sec_v0_1_secrets_and_injection.py"
+        ]
+      }
+    },
+    {
+      "version": "0.2.0",
+      "summary": "ProviderProfile templates, Loopback Browser Companion BridgeServer, native Google Colab CU runtime, and 3-group CI governance",
+      "unit_groups": {
+        "functional": [
+          "tests/functional/test_providers.py",
+          "tests/functional/test_bridge.py",
+          "tests/functional/test_colab.py",
+          "tests/functional/test_suite_governance.py"
+        ],
+        "performance": [
+          "tests/performance/test_perf_v0_2_providers_and_bridge.py"
+        ],
+        "security": [
+          "tests/security/test_sec_v0_2_bridge_and_dotenv_hardening.py"
+        ]
+      }
+    }
+  ]
+}

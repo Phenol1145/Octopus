@@ -1,0 +1,103 @@
+name: Octopus 3-Group Evolutionary CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "ci/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: octopus-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-test-evolution:
+    name: "Gate: 3-Group Evolutionary Audit"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify 3-group partition & per-version unit group growth
+        run: python scripts/verify_test_groups.py
+
+  test-functional:
+    name: "Group 1: Functional (${{ matrix.os }}, py${{ matrix.python-version }})"
+    needs: audit-test-evolution
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Python package & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+      - name: Run Group 1 — Functional Test Suite
+        run: python -m pytest -m functional -v
+      - name: Run Browser Companion Node Suite & UI Bundle Build (Ubuntu py3.12)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Verify MV3 Extension Tests & Frontend Bundles
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          node --test browser-extension/tests/detector.test.mjs
+          cd ui && npm ci && npm run build && cd ..
+          node browser-extension/build.mjs
+
+  test-performance:
+    name: "Group 2: Performance & Concurrency"
+    needs: audit-test-evolution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package & pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+      - name: Run Group 2 — Performance Test Suite
+        run: python -m pytest -m performance -v
+
+  test-security:
+    name: "Group 3: Security & Isolation"
+    needs: audit-test-evolution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package & pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+      - name: Run Group 3 — Security Test Suite
+        run: python -m pytest -m security -v

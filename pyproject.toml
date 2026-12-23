@@ -22,4 +22,9 @@ include = ["octopus*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q --strict-markers"
+markers = [
+  "functional: Functional behavior and end-to-end feature tests",
+  "performance: Concurrency speedup, latency budget, and scaling throughput tests",
+  "security: Secret hygiene, loopback auth, injection prevention, and isolation boundary tests",
+]
