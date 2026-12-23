@@ -183,6 +183,11 @@ function renderRegisteredNodes(normalized) {
       title.className = "node-name";
       title.textContent = nodeId;
 
+      const visTag = document.createElement("span");
+      visTag.className = "mini-tag";
+      visTag.textContent = node.visibility === "private" ? "🔒 private" : "🌐 public";
+      title.appendChild(visTag);
+
       if (isBilling) {
         const billTag = document.createElement("span");
         billTag.className = "mini-tag billing";
@@ -258,7 +263,12 @@ async function loadInitialConfig() {
   renderProviderOptions();
   const cfg = await sendBg({ type: "OCTOPUS_GET_CONFIG" });
   if (cfg.ok) {
-    document.getElementById("bridge-port").value = String(cfg.port || 27182);
+    const port = cfg.port || 27182;
+    document.getElementById("bridge-port").value = String(port);
+    const consoleLink = document.getElementById("open-web-console-btn");
+    if (consoleLink) {
+      consoleLink.href = `http://127.0.0.1:${port}/`;
+    }
     if (cfg.token) {
       document.getElementById("pairing-token").value = cfg.token;
     }
@@ -474,6 +484,8 @@ async function handleEnrollSubmit() {
         gpu_count: document.getElementById("f-gpu-count").value,
         start_billing: startBilling,
         auto_shutdown_on_idle: document.getElementById("f-auto-shutdown").checked,
+        visibility: document.getElementById("f-visibility")?.value || "public",
+        workspace_id: document.getElementById("f-workspace-id")?.value || "",
         provider: selectedProvider,
         role: selectedProfile?.default_role,
       },
@@ -527,6 +539,26 @@ document.getElementById("save-bridge-btn").addEventListener("click", async () =>
 document.getElementById("refresh-status-btn").addEventListener("click", () => {
   showBanner("", "");
   refreshStatus();
+});
+
+document.getElementById("open-web-console-btn").addEventListener("click", async (e) => {
+  e.preventDefault();
+  const rawPort = Number.parseInt(document.getElementById("bridge-port").value || "27182", 10);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 27182;
+  let token = (document.getElementById("pairing-token").value || "").trim();
+  if (!token) {
+    const cfg = await sendBg({ type: "OCTOPUS_GET_CONFIG" });
+    if (cfg?.ok && cfg.token) {
+      token = String(cfg.token).trim();
+    }
+  }
+  const baseUrl = `http://127.0.0.1:${port}/`;
+  const targetUrl = token ? `${baseUrl}?token=${encodeURIComponent(token)}` : baseUrl;
+  if (typeof chrome !== "undefined" && chrome.tabs?.create) {
+    await chrome.tabs.create({ url: targetUrl });
+  } else {
+    window.open(targetUrl, "_blank", "noopener");
+  }
 });
 
 document.getElementById("manual-toggle-btn").addEventListener("click", () => {

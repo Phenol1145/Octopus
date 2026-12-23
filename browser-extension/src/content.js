@@ -668,11 +668,14 @@
     const gpuCount = Number.isInteger(parsedGpuCount) && parsedGpuCount > 0 ? parsedGpuCount : 1;
     const project = String(form.project || "default").trim() || "default";
     const password = form.password ? String(form.password) : "";
+    const rawVisibility = String(form.visibility ?? "").trim().toLowerCase();
+    const visibility = rawVisibility === "private" ? "private" : "public";
+    const workspaceId = form.workspace_id !== void 0 && form.workspace_id !== null ? String(form.workspace_id).trim() : "";
     const tags = [provider];
     if (gpuModel) {
       tags.push(gpuModel);
     }
-    return {
+    const payload = {
       node_id: nodeId,
       ssh_command: parsed.sshCommand,
       host: parsed.host,
@@ -693,8 +696,13 @@
       project,
       gpu_model: gpuModel,
       gpu_count: gpuCount,
+      visibility,
       tags
     };
+    if (workspaceId) {
+      payload.workspace_id = workspaceId;
+    }
+    return payload;
   }
   function formatCurrencyBurn(currency, amount) {
     const sym = currency === "USD" ? "$" : currency === "CNY" ? "¥" : `${currency} `;
@@ -1522,6 +1530,20 @@
             </div>
           </div>
 
+          <div class="oct-grid-2">
+            <div class="oct-field">
+              <label for="oct-visibility">工作空间可见性 (Visibility)</label>
+              <select id="oct-visibility">
+                <option value="public">🌐 Public (共享)</option>
+                <option value="private">🔒 Private (私有)</option>
+              </select>
+            </div>
+            <div class="oct-field">
+              <label for="oct-workspace-id">空间 ID (workspace_id, 可选)</label>
+              <input type="text" id="oct-workspace-id" class="oct-mono" placeholder="留空跟随当前空间" />
+            </div>
+          </div>
+
           <div class="oct-field">
             <label for="oct-ssh-cmd">SSH 登录指令</label>
             <input type="text" id="oct-ssh-cmd" class="oct-mono" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" />
@@ -1914,6 +1936,8 @@
             gpu_count: shadowRoot.getElementById("oct-gpu-count").value,
             auto_shutdown_on_idle: shadowRoot.getElementById("oct-auto-shutdown").checked,
             start_billing: startBilling,
+            visibility: shadowRoot.getElementById("oct-visibility").value,
+            workspace_id: shadowRoot.getElementById("oct-workspace-id").value,
             provider: selectedProvider,
             role: selectedProfile?.default_role
           },
@@ -1937,9 +1961,10 @@
         shadowRoot.getElementById("oct-node-id").value = payload.node_id;
         const pwdNote = hadPassword ? "密码已安全存入本机 ~/.env" : "密钥认证已绑定";
         const billNote = startBilling ? "计费已开启" : "计费待命";
+        const visNote = payload.visibility === "private" ? "🔒 Private" : "🌐 Public";
         showStatusBanner(
           "ok",
-          `✅ 已同步至 Antigravity Octopus！${pwdNote}，${billNote} (${payload.node_id})`
+          `✅ 已同步至 Octopus (${visNote})！${pwdNote}，${billNote} (${payload.node_id})`
         );
         await refreshBridgeStatus();
       } else {

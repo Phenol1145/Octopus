@@ -1015,12 +1015,21 @@ export function buildEnrollPayload(form = {}, { pageUrl = "", providers = [] } =
   const project = String(form.project || "default").trim() || "default";
   const password = form.password ? String(form.password) : "";
 
+  const rawVisibility = String(form.visibility ?? "")
+    .trim()
+    .toLowerCase();
+  const visibility = rawVisibility === "private" ? "private" : "public";
+  const workspaceId =
+    form.workspace_id !== undefined && form.workspace_id !== null
+      ? String(form.workspace_id).trim()
+      : "";
+
   const tags = [provider];
   if (gpuModel) {
     tags.push(gpuModel);
   }
 
-  return {
+  const payload = {
     node_id: nodeId,
     ssh_command: parsed.sshCommand,
     host: parsed.host,
@@ -1041,8 +1050,15 @@ export function buildEnrollPayload(form = {}, { pageUrl = "", providers = [] } =
     project,
     gpu_model: gpuModel,
     gpu_count: gpuCount,
+    visibility,
     tags,
   };
+
+  if (workspaceId) {
+    payload.workspace_id = workspaceId;
+  }
+
+  return payload;
 }
 
 function formatCurrencyBurn(currency, amount) {
