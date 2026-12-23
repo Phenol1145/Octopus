@@ -29,12 +29,24 @@ def create_web_server(
     agent_id: str | None = None,
     workspace_mode: str | None = None,
     workspace_id: str | None = None,
+    lightweight: bool = False,
 ) -> BridgeServer:
     """Create a standalone Web Console `BridgeServer`, wiring full FastMCP tools when available."""
     resolved_data = Path(data_dir).expanduser()
     resolved_env = Path(env_path).expanduser()
 
     bridge: BridgeServer
+    if lightweight:
+        bridge = BridgeServer(
+            data_dir=resolved_data,
+            env_path=resolved_env,
+            port=port,
+            ui_html_path=ui_html_path,
+        )
+        if start_bridge:
+            bridge.start_in_thread()
+        return bridge
+
     try:
         from octopus.server import create_octopus_server
 
@@ -138,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         agent_id=args.agent_id,
         workspace_mode=args.workspace_mode,
         workspace_id=args.workspace_id,
+        lightweight=bool(args.print_url),
     )
     if not bridge.running:
         sys.stderr.write(f"Error: Failed to bind Octopus Web Console on 127.0.0.1 (requested port {args.port}).\n")

@@ -276,6 +276,19 @@ class ProviderRegistry:
         self.providers_path = self.data_dir / "providers.json"
         self.lock_path = self.data_dir / ".providers.lock"
         self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int, int] | None = (-1, -1, -1)
+        self._cached_merged: dict[str, ProviderProfile] | None = None
+
+    def _file_sig_unlocked(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.providers_path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
+
+    def _invalidate_cache_unlocked(self) -> None:
+        self._cache_sig = (-1, -1, -1)
+        self._cached_merged = None
 
     def _load_overrides_unlocked(self) -> dict[str, ProviderProfile]:
         if not self.providers_path.exists():
@@ -320,24 +333,41 @@ class ProviderRegistry:
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
             os.replace(tmp_path, self.providers_path)
+            self._invalidate_cache_unlocked()
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    def _merged_unlocked(self) -> dict[str, ProviderProfile]:
+    def _merged_readonly_unlocked(self) -> dict[str, ProviderProfile]:
+        sig = self._file_sig_unlocked()
+        if self._cached_merged is not None and sig == self._cache_sig:
+            return self._cached_merged
         merged: dict[str, ProviderProfile] = {
             pid: copy.deepcopy(prof) for pid, prof in BUILTIN_PROVIDERS.items()
         }
-        for pid, prof in self._load_overrides_unlocked().items():
-            cloned = copy.deepcopy(prof)
-            cloned.builtin = pid in BUILTIN_PROVIDERS
-            merged[pid] = cloned
+        if sig is not None:
+            for pid, prof in self._load_overrides_unlocked().items():
+                cloned = copy.deepcopy(prof)
+                cloned.builtin = pid in BUILTIN_PROVIDERS
+                merged[pid] = cloned
+        self._cache_sig = sig
+        self._cached_merged = merged
         return merged
 
+    def _merged_unlocked(self) -> dict[str, ProviderProfile]:
+        return {
+            pid: copy.deepcopy(prof) for pid, prof in self._merged_readonly_unlocked().items()
+        }
+
     def list_providers(self, category: str | None = None) -> list[ProviderProfile]:
-        with self._lock, interprocess_lock(self.lock_path):
-            providers = list(self._merged_unlocked().values())
+        with self._lock:
+            sig = self._file_sig_unlocked()
+            if self._cached_merged is not None and sig == self._cache_sig:
+                providers = [copy.deepcopy(p) for p in self._cached_merged.values()]
+            else:
+                with interprocess_lock(self.lock_path):
+                    providers = list(self._merged_unlocked().values())
         if category:
             cat_norm = category.strip()
             return [p for p in providers if p.category == cat_norm]
@@ -347,16 +377,28 @@ class ProviderRegistry:
         pid = (provider_id or "").strip()
         if not pid:
             return False
-        with self._lock, interprocess_lock(self.lock_path):
-            return pid in self._merged_unlocked()
+        if pid in BUILTIN_PROVIDERS:
+            return True
+        with self._lock:
+            sig = self._file_sig_unlocked()
+            if self._cached_merged is not None and sig == self._cache_sig:
+                return pid in self._cached_merged
+            with interprocess_lock(self.lock_path):
+                return pid in self._merged_readonly_unlocked()
 
     def get_provider(self, provider_id: str) -> ProviderProfile:
         pid = (provider_id or "").strip()
-        with self._lock, interprocess_lock(self.lock_path):
-            merged = self._merged_unlocked()
-            if pid not in merged:
-                raise KeyError(f"ProviderProfile not found: {provider_id}")
-            return merged[pid]
+        with self._lock:
+            sig = self._file_sig_unlocked()
+            if self._cached_merged is not None and sig == self._cache_sig:
+                if pid not in self._cached_merged:
+                    raise KeyError(f"ProviderProfile not found: {provider_id}")
+                return copy.deepcopy(self._cached_merged[pid])
+            with interprocess_lock(self.lock_path):
+                merged = self._merged_readonly_unlocked()
+                if pid not in merged:
+                    raise KeyError(f"ProviderProfile not found: {provider_id}")
+                return copy.deepcopy(merged[pid])
 
     def upsert_provider(self, profile: ProviderProfile) -> ProviderProfile:
         pid = (profile.provider_id or "").strip()
@@ -397,7 +439,13 @@ class ProviderRegistry:
         """Match `host` against custom providers first (precedence), then built-ins, with role-aware fallback."""
         h = (host or "").strip()
         if h:
-            all_providers = self.list_providers()
+            with self._lock:
+                sig = self._file_sig_unlocked()
+                if self._cached_merged is not None and sig == self._cache_sig:
+                    all_providers = list(self._cached_merged.values())
+                else:
+                    with interprocess_lock(self.lock_path):
+                        all_providers = list(self._merged_readonly_unlocked().values())
             custom_providers = [p for p in all_providers if not p.builtin]
             builtin_providers = [p for p in all_providers if p.builtin]
 
