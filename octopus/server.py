@@ -244,14 +244,14 @@ def create_octopus_server(
     @mcp.tool(name="octopus_dashboard", title="Octopus Compute", meta=PANE_META)
     async def octopus_dashboard(probe: bool = False) -> CallToolResult:
         """Open or refresh the Octopus Cloud Compute & Cost Accounting dashboard in the side pane."""
-        nodes = ctx.registry.list_nodes()
-        if probe and nodes:
-            tels = await probe_fleet(nodes, ctx.runner)
-            for n, t in zip(nodes, tels):
+        visible_nodes = filter_visible_resources(ctx.registry.list_nodes(), ctx.workspace)
+        if probe and visible_nodes:
+            tels = await probe_fleet(visible_nodes, ctx.runner)
+            for n, t in zip(visible_nodes, tels):
                 ctx.record_probe_and_lifecycle(n, t)
         state = ctx.build_dashboard_state()
         msg = (
-            f"Octopus Dashboard: {len(nodes)} nodes registered, "
+            f"Octopus Dashboard: {len(state['nodes'])} nodes visible, "
             f"{len(state['jobs'])} jobs tracked, "
             f"{state['cost'].get('active_session_count', 0)} active billing session(s)."
         )
@@ -261,20 +261,22 @@ def create_octopus_server(
     def octopus_workspace_context(
         action: str = "get",
         workspace_mode: str | None = None,
+        mode: str | None = None,
         workspace_id: str | None = None,
         agent_id: str | None = None,
         include_public: bool | None = None,
         include_foreign: bool | None = None,
     ) -> dict[str, Any]:
         """Inspect or dynamically declare the active MCP cooperative workspace context (`public` vs `private`)."""
+        eff_mode = workspace_mode if workspace_mode is not None else mode
         has_updates = any(
             v is not None
-            for v in (workspace_mode, workspace_id, agent_id, include_public, include_foreign)
+            for v in (eff_mode, workspace_id, agent_id, include_public, include_foreign)
         )
         if action.strip().lower() == "set" or has_updates:
             ctx.workspace.update(
                 agent_id=agent_id,
-                workspace_mode=workspace_mode,
+                workspace_mode=eff_mode,
                 workspace_id=workspace_id,
                 include_public=include_public,
                 include_foreign=include_foreign,
@@ -554,7 +556,8 @@ def create_octopus_server(
             explicit_fields.add("auth_type")
 
         if role.strip():
-            node.role = role.strip()
+            norm_role = "direct" if role.strip() == "worker" else role.strip()
+            node.role = norm_role
             explicit_fields.add("role")
         if workdir.strip():
             node.workdir = workdir.strip()
@@ -632,11 +635,43 @@ def create_octopus_server(
     def octopus_import_ssh_config(
         config_path: str = "~/.ssh/config",
         filter_aliases: list[str] | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Batch-import concrete SSH hosts from ~/.ssh/config into the Octopus node registry with provider matching."""
-        imported = ctx.registry.import_from_ssh_config(config_path=config_path, filter_aliases=filter_aliases)
+        from octopus.ssh_parser import parse_ssh_config
+
+        path = Path(config_path).expanduser()
+        if not path.exists():
+            return {"ok": True, "imported_count": 0, "nodes": [], "skipped_conflicts": []}
+
+        parsed_nodes = parse_ssh_config(path.read_text(encoding="utf-8"))
+        if filter_aliases is not None:
+            allowed = set(filter_aliases)
+            parsed_nodes = [
+                n for n in parsed_nodes if n.ssh_config_alias in allowed or n.node_id in allowed
+            ]
+
         enriched: list[ComputeNode] = []
-        for node in imported:
+        skipped_conflicts: list[dict[str, Any]] = []
+        for node in parsed_nodes:
+            try:
+                existing_node = ctx.registry.get_node(node.node_id)
+            except KeyError:
+                existing_node = None
+
+            if existing_node is not None:
+                conflict = check_cooperative_action(
+                    existing_node,
+                    ctx.workspace,
+                    action="import_ssh_config_overwrite",
+                    target_id=node.node_id,
+                    active_jobs=ctx.jobs.list_jobs(node_id=node.node_id),
+                    force=force,
+                )
+                if conflict is not None:
+                    skipped_conflicts.append(conflict)
+                    continue
+
             explicit_fields: set[str] = {"auth_type", "password_env_var"}
             if node.user != "root":
                 explicit_fields.add("user")
@@ -655,9 +690,15 @@ def create_octopus_server(
                     provider_id=matched_pid,
                 )
             node.auth_type = "ssh_config"
+            stamp_ownership(node, ctx.workspace)
             enriched.append(ctx.registry.upsert_node(node))
 
-        return {"ok": True, "imported_count": len(enriched), "nodes": [n.to_dict() for n in enriched]}
+        return {
+            "ok": True,
+            "imported_count": len(enriched),
+            "nodes": [n.to_dict() for n in enriched],
+            "skipped_conflicts": skipped_conflicts,
+        }
 
     @mcp.tool()
     def octopus_list_nodes(
@@ -847,7 +888,10 @@ def create_octopus_server(
         else:
             if not command.strip():
                 raise ValueError("Provide either command or per_node_commands.")
-            nodes = [ctx.registry.get_node(nid) for nid in node_ids] if node_ids else ctx.registry.list_nodes(role="direct")
+            if node_ids:
+                nodes = [ctx.registry.get_node(nid) for nid in node_ids]
+            else:
+                nodes = filter_visible_resources(ctx.registry.list_nodes(role="direct"), ctx.workspace)
             cmd_arg = command
 
         results = await ctx.runner.run_parallel(nodes, cmd_arg, timeout=timeout, max_concurrency=max_concurrency)
@@ -919,9 +963,12 @@ def create_octopus_server(
             project=project,
             experiment=experiment,
             auto_shutdown=auto_shutdown,
+            owner_agent=ctx.workspace.agent_id,
+            workspace_id=ctx.workspace.workspace_id,
+            visibility=ctx.workspace.workspace_mode,
         )
         stamp_ownership(job, ctx.workspace)
-        ctx.jobs.upsert_job(job) if hasattr(ctx.jobs, "upsert_job") else None
+        ctx.jobs.upsert_job(job)
         billing_sess = None
         if start_billing and node.cost_policy.hourly_rate > 0:
             active_for_node = [s for s in ctx.ledger.list_sessions(active_only=True) if s.node_id == node_id]
@@ -933,6 +980,9 @@ def create_octopus_server(
                     experiment=experiment,
                     job_id=job.job_id,
                     gpu_count=gpu_cnt,
+                    owner_agent=ctx.workspace.agent_id,
+                    workspace_id=ctx.workspace.workspace_id,
+                    visibility=ctx.workspace.workspace_mode,
                 ).to_dict()
         return {"ok": True, "job": job.to_dict(), "billing_session": billing_sess}
 
@@ -941,6 +991,7 @@ def create_octopus_server(
         jobs_spec: list[dict[str, Any]],
         project: str = "default",
         start_billing: bool = True,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Concurrently launch multiple detached ablation/training jobs across multiple SSH nodes/GPUs.
 
@@ -949,6 +1000,18 @@ def create_octopus_server(
         targets = []
         for item in jobs_spec:
             node = ctx.registry.get_node(item["node_id"])
+            want_shutdown = bool(item.get("auto_shutdown", False))
+            if want_shutdown:
+                conflict = check_cooperative_action(
+                    node,
+                    ctx.workspace,
+                    action="launch_parallel_job_auto_shutdown",
+                    target_id=node.node_id,
+                    active_jobs=ctx.jobs.list_jobs(node_id=node.node_id),
+                    force=force,
+                )
+                if conflict is not None:
+                    return {"ok": False, **conflict}
             targets.append(
                 {
                     "node": node,
@@ -959,10 +1022,16 @@ def create_octopus_server(
                     "env_vars": item.get("env_vars"),
                     "project": item.get("project", project),
                     "experiment": item.get("experiment", ""),
-                    "auto_shutdown": bool(item.get("auto_shutdown", False)),
+                    "auto_shutdown": want_shutdown,
+                    "owner_agent": ctx.workspace.agent_id,
+                    "workspace_id": ctx.workspace.workspace_id,
+                    "visibility": ctx.workspace.workspace_mode,
                 }
             )
         launched = await ctx.jobs.launch_parallel_jobs(targets, ctx.runner)
+        for job in launched:
+            stamp_ownership(job, ctx.workspace)
+            ctx.jobs.upsert_job(job)
         started_sessions = []
         if start_billing:
             active_nodes = {s.node_id for s in ctx.ledger.list_sessions(active_only=True)}
@@ -975,6 +1044,9 @@ def create_octopus_server(
                         experiment=job.experiment,
                         job_id=job.job_id,
                         gpu_count=len(job.gpu_indices) if job.gpu_indices else 1,
+                        owner_agent=ctx.workspace.agent_id,
+                        workspace_id=ctx.workspace.workspace_id,
+                        visibility=ctx.workspace.workspace_mode,
                     )
                     active_nodes.add(node.node_id)
                     started_sessions.append(sess.to_dict())
@@ -1297,7 +1369,16 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Start an active GPU cost billing session for a registered node."""
         node = ctx.registry.get_node(node_id)
-        sess = ctx.ledger.start_session(node, project=project, experiment=experiment, gpu_count=gpu_count, notes=notes)
+        sess = ctx.ledger.start_session(
+            node,
+            project=project,
+            experiment=experiment,
+            gpu_count=gpu_count,
+            notes=notes,
+            owner_agent=ctx.workspace.agent_id,
+            workspace_id=ctx.workspace.workspace_id,
+            visibility=ctx.workspace.workspace_mode,
+        )
         return {"ok": True, "session": sess.to_dict()}
 
     @mcp.tool()
@@ -1339,12 +1420,15 @@ def create_octopus_server(
     # ------------------------------------------------------------------
     @mcp.tool(meta=APP_ONLY_META)
     async def octopus_app_refresh(probe: bool = False) -> CallToolResult:
-        nodes = ctx.registry.list_nodes()
-        if probe and nodes:
-            tels = await probe_fleet(nodes, ctx.runner)
-            for n, t in zip(nodes, tels):
+        visible_nodes = filter_visible_resources(ctx.registry.list_nodes(), ctx.workspace)
+        if probe and visible_nodes:
+            tels = await probe_fleet(visible_nodes, ctx.runner)
+            for n, t in zip(visible_nodes, tels):
                 ctx.record_probe_and_lifecycle(n, t)
-        for j in ctx.jobs.list_jobs(status="running"):
+        visible_running_jobs = filter_visible_resources(
+            ctx.jobs.list_jobs(status="running"), ctx.workspace
+        )
+        for j in visible_running_jobs:
             try:
                 node = ctx.registry.get_node(j.node_id)
                 await ctx.jobs.refresh_job(j.job_id, node, ctx.runner)
@@ -1600,8 +1684,12 @@ def create_octopus_server(
     def octopus_app_toggle_billing(node_id: str, active: bool) -> CallToolResult:
         if active:
             node = ctx.registry.get_node(node_id)
-            sess = ctx.ledger.start_session(node)
-            stamp_ownership(sess, ctx.workspace)
+            ctx.ledger.start_session(
+                node,
+                owner_agent=ctx.workspace.agent_id,
+                workspace_id=ctx.workspace.workspace_id,
+                visibility=ctx.workspace.workspace_mode,
+            )
         else:
             ctx.ledger.stop_session(node_id=node_id)
         return _tool_result("Updated billing", ctx.build_dashboard_state())

@@ -142,3 +142,113 @@ def test_standalone_web_console_serves_workspace_state_and_write_only_password_a
         assert nodes[0]["owner_agent"] == "web-admin"
     finally:
         srv.stop()
+
+
+def test_private_job_persistence_active_job_guard_and_scoped_probe_exec(tmp_path: Path):
+    """Regression test: launched RemoteJob/BillingSession persist ownership to disk, block foreign shutdown, and private probe/exec skip foreign nodes."""
+    from octopus.models import CommandResult
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.touched_nodes: list[str] = []
+
+        async def run(self, node, cmd: str, timeout: float = 30.0, env=None) -> CommandResult:
+            self.touched_nodes.append(node.node_id)
+            if "BACKEND=" in cmd or "oct_job-" in cmd:
+                out = "BACKEND=nohup\nPID=7788\nALIVE=1\nEXIT_CODE=\nFINISHED_AT=\n"
+            else:
+                out = "ok\n"
+            return CommandResult(node_id=node.node_id, command=cmd, exit_code=0, stdout=out, stderr="", duration_sec=0.01)
+
+        async def run_parallel(self, nodes, cmd_arg, timeout: float = 60.0, max_concurrency: int = 8):
+            results = []
+            for n in nodes:
+                c = cmd_arg[n.node_id] if isinstance(cmd_arg, dict) else cmd_arg
+                results.append(await self.run(n, c, timeout=timeout))
+            return results
+
+        def list_tunnels(self):
+            return []
+
+    async def _scenario():
+        shared_dir = tmp_path / "shared_reg"
+        env_path = tmp_path / ".env"
+        runner_gpt = FakeRunner()
+        runner_agy = FakeRunner()
+
+        mcp_gpt, ctx_gpt = create_octopus_server(
+            data_dir=shared_dir,
+            env_path=env_path,
+            runner=runner_gpt,
+            start_bridge=False,
+            agent_id="codex-gpt",
+            workspace_mode="public",
+        )
+        # Verify `mode="private"` backward-compatible alias works identically to `workspace_mode="private"`
+        ws_set = _unwrap_mcp_call(
+            await mcp_gpt.call_tool(
+                "octopus_workspace_context",
+                {"mode": "private", "workspace_id": "gpt-train"},
+            )
+        )
+        assert ws_set["workspace"]["workspace_mode"] == "private"
+        assert ws_set["workspace"]["workspace_id"] == "gpt-train"
+
+        mcp_agy, ctx_agy = create_octopus_server(
+            data_dir=shared_dir,
+            env_path=env_path,
+            runner=runner_agy,
+            start_bridge=False,
+            agent_id="antigravity",
+            workspace_mode="private",
+            workspace_id="crystal-gen",
+        )
+
+        # GPT registers a shared public node + a private GPT node, and launches a job on the shared node
+        await mcp_gpt.call_tool(
+            "octopus_add_node",
+            {"host": "10.0.0.10", "node_id": "shared-box", "hourly_rate": 5.0, "visibility": "public"},
+        )
+        await mcp_gpt.call_tool(
+            "octopus_add_node",
+            {"host": "10.0.0.11", "node_id": "gpt-private-box", "hourly_rate": 3.0},
+        )
+        launch_res = _unwrap_mcp_call(
+            await mcp_gpt.call_tool(
+                "octopus_launch_job",
+                {"node_id": "shared-box", "command": "python train_gpt.py", "name": "gpt-run"},
+            )
+        )
+        assert launch_res["ok"] is True
+        jid = launch_res["job"]["job_id"]
+
+        # Persisted `jobs.json` and `cost_ledger.json` MUST retain owner_agent='codex-gpt', visibility='private'
+        reloaded_job = ctx_gpt.jobs.get_job(jid)
+        assert reloaded_job.owner_agent == "codex-gpt"
+        assert reloaded_job.workspace_id == "gpt-train"
+        assert reloaded_job.visibility == "private"
+        gpt_status = _unwrap_mcp_call(await mcp_gpt.call_tool("octopus_job_status", {"refresh": False}))
+        assert any(j["job_id"] == jid for j in gpt_status["jobs"])
+        assert ctx_gpt.ledger.list_sessions()[0].owner_agent == "codex-gpt"
+
+        # Antigravity adds its own private node; fleet probe & exec_parallel MUST NOT touch `gpt-private-box`!
+        await mcp_agy.call_tool(
+            "octopus_add_node",
+            {"host": "10.0.0.22", "node_id": "agy-private-box"},
+        )
+        runner_agy.touched_nodes.clear()
+        await mcp_agy.call_tool("octopus_dashboard", {"probe": True})
+        await mcp_agy.call_tool("octopus_exec_parallel", {"command": "nvidia-smi -L"})
+        assert "gpt-private-box" not in runner_agy.touched_nodes
+        assert "agy-private-box" in runner_agy.touched_nodes
+
+        # Antigravity attempting to shut down `shared-box` while GPT's running job is active MUST hit advisory_conflict!
+        shut_res = _unwrap_mcp_call(
+            await mcp_agy.call_tool("octopus_shutdown_node", {"node_id": "shared-box"})
+        )
+        assert shut_res["ok"] is False
+        assert shut_res["advisory_conflict"] is True
+        assert shut_res["status"] == "advisory_conflict"
+        assert jid in shut_res["active_foreign_jobs"]
+
+    asyncio.run(_scenario())

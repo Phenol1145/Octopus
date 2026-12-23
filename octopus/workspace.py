@@ -312,6 +312,7 @@ def check_cooperative_action(
         reasons.append("unclaimed/external Colab session is protected while in private workspace mode")
 
     return {
+        "status": "advisory_conflict",
         "advisory_conflict": True,
         "action": action,
         "target_id": resolved_id,

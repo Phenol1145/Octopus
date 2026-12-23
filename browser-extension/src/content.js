@@ -269,7 +269,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -281,7 +281,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -293,7 +293,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -305,7 +305,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -317,7 +317,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -329,7 +329,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     }),
     Object.freeze({
@@ -353,7 +353,7 @@
       default_billing_mode: "per_instance",
       default_hourly_rate: 0,
       default_auto_shutdown_on_idle: false,
-      default_role: "worker",
+      default_role: "direct",
       builtin: true
     })
   ]);
@@ -386,8 +386,8 @@
       raw.default_auto_shutdown_on_idle ?? raw.auto_shutdown_on_idle ?? builtinBase?.default_auto_shutdown_on_idle ?? false
     );
     const defaultRole = String(
-      raw.default_role ?? raw.role ?? builtinBase?.default_role ?? (providerId === "slurm" ? "slurm_login" : "worker")
-    ).trim() || "worker";
+      raw.default_role ?? raw.role ?? builtinBase?.default_role ?? (providerId === "slurm" ? "slurm_login" : "direct")
+    ).trim() || "direct";
     const isBuiltin = typeof raw.builtin === "boolean" ? raw.builtin : typeof raw.is_builtin === "boolean" ? raw.is_builtin : Boolean(builtinBase);
     return {
       ...raw,
@@ -653,9 +653,10 @@
       form.currency || profile?.default_currency || defaultCurrencyForProvider(provider)
     ).trim().toUpperCase();
     const billingMode = (form.billing_mode || profile?.default_billing_mode) === "per_gpu" ? "per_gpu" : "per_instance";
-    const role = String(
-      form.role || profile?.default_role || (provider === "slurm" ? "slurm_login" : "worker")
+    const rawRole = String(
+      form.role || profile?.default_role || (provider === "slurm" ? "slurm_login" : "direct")
     ).trim();
+    const role = rawRole === "worker" ? "direct" : rawRole;
     let budgetLimit = null;
     if (form.budget_limit !== void 0 && form.budget_limit !== null && String(form.budget_limit).trim() !== "") {
       const b = Number.parseFloat(String(form.budget_limit));

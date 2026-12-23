@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/Phenol1145/Octopus/actions/workflows/ci.yml/badge.svg)](https://github.com/Phenol1145/Octopus/actions/workflows/ci.yml)
 [![version](https://img.shields.io/badge/version-1.0.0-0ea5e9)](pyproject.toml)
-[![tests](https://img.shields.io/badge/tests-143%20py%20%2B%2014%20js%20passed-10b981)](tests/)
+[![tests](https://img.shields.io/badge/tests-144%20py%20%2B%2014%20js%20passed-10b981)](tests/)
 [![python](https://img.shields.io/badge/python-3.11%2B-3b82f6)](pyproject.toml)
 [![web-ui](https://img.shields.io/badge/Web--UI-127.0.0.1%3A27182-14b8a6)](octopus/web.py)
 [![mcp-app](https://img.shields.io/badge/MCP%20App-SEP--1865-8b5cf6)](ui/)
@@ -94,12 +94,12 @@ When two or more AI agents run side-by-side on the same machine (for example, **
 
 1. **Declare `public` or `private` Workspace Mode** (non-mandatory, cooperative by design):
    - **CLI / MCP Config**: `./bin/octopus-mcp --workspace-mode private --agent-id antigravity --workspace-id crystal-gen` (or `OCTOPUS_WORKSPACE_MODE=private`).
-   - **Runtime Tool / Web-UI**: Call `octopus_workspace_context(mode="private", workspace_id="crystal-gen")` or toggle the **Workspace Bar** at the top of the Web-UI.
+   - **Runtime Tool / Web-UI**: Call `octopus_workspace_context(workspace_mode="private", workspace_id="crystal-gen")` or toggle the **Workspace Bar** at the top of the Web-UI.
 2. **Default Visibility Filtering with Opt-In Discovery**:
-   - In `private` mode, `octopus_list_nodes`, `octopus_probe_gpus`, and `octopus_job_status` show only your workspace's private resources by default (`include_public=True` or `include_foreign=True` lets you inspect shared/sibling resources explicitly).
-   - Newly added nodes, launched jobs, Colab sessions, and billing sessions are automatically stamped with `owner_agent_id`, `workspace_id`, and `visibility`.
+   - In `private` mode, `octopus_list_nodes`, `octopus_probe_gpus`, `octopus_dashboard`, `octopus_exec_parallel`, and `octopus_job_status` scope strictly to your workspace's private resources by default (`include_public=True` or `include_foreign=True` lets you inspect shared/sibling resources explicitly).
+   - Newly added nodes, launched jobs, Colab sessions, and billing sessions are automatically stamped with `owner_agent`, `workspace_id`, and `visibility`.
 3. **Advisory Conflict Guards & Foreign Colab Immunity**:
-   - Destructive actions (`octopus_shutdown_node`, `octopus_remove_node`, `octopus_stop_job`, `auto_shutdown`, or overwriting an existing node ID) targeting another agent's resource return `{ "status": "advisory_conflict", ... }` when `force=False`. With explicit user consent, passing `force=True` (or clicking **强制接管并继续** in the Web-UI banner) overrides cooperatively.
+   - Destructive actions (`octopus_shutdown_node`, `octopus_remove_node`, `octopus_stop_job`, `auto_shutdown`, or overwriting an existing node ID) targeting another agent's resource return `{ "ok": false, "status": "advisory_conflict", "advisory_conflict": true, ... }` when `force=False`. With explicit user consent, passing `force=True` (or clicking **强制接管并继续** in the Web-UI banner) overrides cooperatively.
    - Unclaimed or foreign-owned `colab-cli` runtimes are automatically excluded from idle auto-shutdown sweeps.
 
 ---
@@ -109,12 +109,12 @@ When two or more AI agents run side-by-side on the same machine (for example, **
 | Domain | MCP Tools | Highlights |
 | :--- | :--- | :--- |
 | **Workspace & Standalone UI** | `octopus_workspace_context`, `octopus_dashboard`, `octopus_bridge_info` | Switch `public` / `private` mode live; dual-transport UI works identically in `http://127.0.0.1:27182` browser tabs and Antigravity MCP side-panes |
-| **Google Colab Runtimes** | `octopus_colab_status`, `octopus_colab_connect`, `octopus_colab_disconnect` | Native `colab-cli` GPU/TPU session lifecycle (`G4`, `H100`, `A100`, `L4`, `T4`, `v5e/v6e`), CU/hr burn tracking & foreign session protection |
+| **Google Colab Runtimes** | `octopus_add_node(provider="colab")`, `octopus_probe_gpus`, `octopus_sync`, `octopus_launch_job`, `octopus_shutdown_node` | Unified `colab-cli` GPU/TPU session transport (`G4`, `H100`, `A100`, `L4`, `T4`, `v5e/v6e`), CU/hr burn tracking & foreign session protection |
 | **Provider Templates** | `octopus_provider_list`, `octopus_provider_upsert`, `octopus_provider_remove`, `octopus_provider_apply` | Built-in (`autodl`, `runpod`, `vastai`, `featurize`, `matpool`, `lambda`, `colab`, `slurm`, `custom`) + custom providers (`host_patterns`, shared ProxyJump/SSH keys, `provider_budget_limit`) |
 | **Node Pool & SSH Config** | `octopus_add_node`, `octopus_import_ssh_config`, `octopus_list_nodes`, `octopus_remove_node` | Auto-stamps workspace ownership & inherits `ProviderProfile` defaults; parses rental SSH strings, `~/.ssh/config`, `ProxyJump`, `ControlMaster` |
 | **GPU Probe & Lifecycle** | `octopus_probe_gpus`, `octopus_shutdown_node` | Single-roundtrip `nvidia-smi` + CPU/RAM/disk probe, automatic idle GPU picker (`pick_idle_gpus`), workspace-safe idle-burn alerts & shutdown hooks |
 | **Parallel Exec & Tunnels** | `octopus_exec`, `octopus_exec_parallel`, `octopus_tunnel` | Broadcast or per-node command fan-out; detached local port forwarding (`localhost:6006 -> remote:6006`) for TensorBoard/Jupyter |
-| **Detached Background Jobs** | `octopus_launch_job`, `octopus_launch_parallel_jobs`, `octopus_job_status`, `octopus_job_logs`, `octopus_stop_job` | `tmux` primary + `nohup` container fallback, `jobs_index.json` ownership tracking, `CUDA_VISIBLE_DEVICES` binding, exit-code capture & `auto_shutdown` |
+| **Detached Background Jobs** | `octopus_launch_job`, `octopus_launch_parallel_jobs`, `octopus_job_status`, `octopus_job_logs`, `octopus_stop_job` | `tmux` primary + `nohup` container fallback, `jobs.json` ownership tracking, `CUDA_VISIBLE_DEVICES` binding, exit-code capture & `auto_shutdown` |
 | **Slurm Cluster Scheduling** | `octopus_slurm_partitions`, `octopus_slurm_submit`, `octopus_slurm_queue`, `octopus_slurm_cancel`, `octopus_slurm_accounting` | Generates `#SBATCH` scripts (`--gres=gpu:...`), parses `sinfo`, `sbatch`, `squeue`, `scancel`, and `sacct` `AllocTRES` GPU allocations |
 | **Rsync & WebDAV / 网盘** | `octopus_sync`, `octopus_storage_add`, `octopus_storage_list`, `octopus_webdav_list`, `octopus_webdav_transfer`, `octopus_rclone_transfer` | Incremental `rsync` (with `tar`-over-`ssh` fallback); zero-dependency remote WebDAV streaming & `rclone` cloud-drive transfers |
 | **Cost Accounting Ledger** | `octopus_cost_estimate`, `octopus_cost_start`, `octopus_cost_stop`, `octopus_cost_summary`, `octopus_cost_export` | Reference rates for `RTX 4090`, `A100`, `H100`, `H20`, `L40S`, and Colab `CU/hr`; tracks active vs. idle cost, budget alerts & CSV/JSON export |
@@ -126,7 +126,7 @@ When two or more AI agents run side-by-side on the same machine (for example, **
 Octopus runs an automated multi-job **GitHub Actions CI pipeline** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) partitioned into three mandatory test suites:
 
 1. **Functional Suite (`pytest -m functional`)**: End-to-end MCP tool behavior, SSH/Slurm/Colab orchestration, WebDAV staging, `flock` concurrency, cooperative `public`/`private` workspace isolation, Standalone Web-UI routes, and MV3 detector tests (`node --test`).
-2. **Performance Suite (`pytest -m performance`)**: Bounded `asyncio` fleet fan-out speedups, high-contention multi-process `flock` atomic write throughput, `ProviderProfile` wildcard matching latency, and concurrent `/api/v1/tools/call` HTTP burst budgets.
+2. **Performance Suite (`pytest -m performance`)**: Bounded `asyncio` fleet fan-out speedups, high-contention multi-process `flock` atomic write throughput, `ProviderProfile` wildcard matching latency, and concurrent `/api/v1/action` & `/api/v1/dashboard` HTTP burst budgets.
 3. **Security Suite (`pytest -m security`)**: Zero-secret persistence (`0600 ~/.env`, `0700 SSH_ASKPASS` cleanup), shell/dotenv injection prevention, loopback-only binding, `Host` DNS-rebinding & `Origin` CSRF rejection, constant-time token/cookie verification, and cross-agent cooperative isolation boundaries.
 
 > **Evolutionary Governance Gate ([`scripts/verify_test_groups.py`](scripts/verify_test_groups.py) + [`tests/suite_manifest.json`](tests/suite_manifest.json))**: Every version bump MUST append at least one new test unit module (`>= 2` tests per file) to **all three** groups (`functional`, `performance`, and `security`), or the CI `Gate` job blocks the build.
@@ -174,7 +174,7 @@ Octopus/
 │   ├── transport.py             # Async SSH runner, 0700 SSH_ASKPASS, parallel fan-out & tunnels
 │   ├── telemetry.py             # nvidia-smi probe parser, idle GPU picker & lifecycle evaluator
 │   ├── cost.py                  # CNY/USD/CU CostLedger, active/idle split & CSV export
-│   ├── jobs.py                  # Detached tmux/nohup job manager & jobs_index.json ownership ledger
+│   ├── jobs.py                  # Detached tmux/nohup job manager & jobs.json ownership ledger
 │   ├── slurm.py                 # #SBATCH generator & sinfo/sbatch/squeue/scancel/sacct client
 │   ├── sync.py                  # Incremental rsync with tar-over-SSH fallback
 │   ├── storage.py               # Zero-dependency stdin-auth WebDAV worker & rclone bridge
@@ -185,7 +185,7 @@ Octopus/
 ├── scripts/verify_test_groups.py# Enforces 3-group test suite growth on every version update
 └── tests/
     ├── suite_manifest.json      # Versioned ledger of functional / performance / security unit groups
-    ├── functional/              # 122 functional & E2E tests
+    ├── functional/              # 123 functional & E2E tests
     ├── performance/             # 8 concurrency, throughput & latency budget tests
     └── security/                # 13 secret-hygiene, CSRF/DNS-rebinding & isolation tests
 ```

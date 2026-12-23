@@ -26,6 +26,9 @@ def create_web_server(
     runner: Any = None,
     ui_html_path: str | Path | None = None,
     start_bridge: bool = True,
+    agent_id: str | None = None,
+    workspace_mode: str | None = None,
+    workspace_id: str | None = None,
 ) -> BridgeServer:
     """Create a standalone Web Console `BridgeServer`, wiring full FastMCP tools when available."""
     resolved_data = Path(data_dir).expanduser()
@@ -41,6 +44,9 @@ def create_web_server(
             runner=runner,
             bridge_port=port,
             start_bridge=False,
+            agent_id=agent_id,
+            workspace_mode=workspace_mode,
+            workspace_id=workspace_id,
         )
         bridge = ctx.bridge
         if ui_html_path is not None:
@@ -96,6 +102,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional override path to compiled dashboard.html",
     )
     parser.add_argument(
+        "--agent-id",
+        default=None,
+        help="Logical AI agent/client identifier (defaults to OCTOPUS_AGENT_ID or 'default')",
+    )
+    parser.add_argument(
+        "--workspace-mode",
+        choices=["public", "private"],
+        default=None,
+        help="Cooperative workspace visibility mode ('public' or 'private')",
+    )
+    parser.add_argument(
+        "--workspace-id",
+        default=None,
+        help="Logical workspace scope identifier (defaults to OCTOPUS_WORKSPACE_ID)",
+    )
+    parser.add_argument(
         "--open",
         action="store_true",
         help="Automatically open the authenticated console URL in the default browser",
@@ -113,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         ui_html_path=args.ui_html,
         start_bridge=True,
+        agent_id=args.agent_id,
+        workspace_mode=args.workspace_mode,
+        workspace_id=args.workspace_id,
     )
     if not bridge.running:
         sys.stderr.write(f"Error: Failed to bind Octopus Web Console on 127.0.0.1 (requested port {args.port}).\n")

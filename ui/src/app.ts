@@ -258,7 +258,7 @@ function createDefaultWorkspaceState(): WorkspaceState {
   return {
     agent_id: 'default',
     workspace_mode: 'public',
-    workspace_id: 'default',
+    workspace_id: 'public',
     include_public: true,
     include_foreign: false,
   };
@@ -2203,7 +2203,7 @@ function buildFallbackMcpConfigs(): McpConfigItem[] {
       id: 'standalone_cli',
       title: 'Standalone Web CLI (独立浏览器控制台)',
       subtitle: '零 AI 客户端依赖 · 任意浏览器直连本机 127.0.0.1 管理算力与账单',
-      snippet: `# 启动独立本地 Web 控制台 (自动打开默认浏览器并绑定安全回环令牌)\noctopus web --port ${state.data.bridge?.port || 27182}\n\n# 或直接访问当前本地桥接 Web 地址:\n${bridgeUrl}/`,
+      snippet: `# 启动独立本地 Web 控制台 (自动打开默认浏览器并绑定安全回环令牌)\n./bin/octopus-web --open --port ${state.data.bridge?.port || 27182}\n\n# 或直接访问当前本地桥接 Web 地址:\n${bridgeUrl}/`,
     },
   ];
 }
@@ -2243,6 +2243,7 @@ function getNormalizedMcpConfigs(): McpConfigItem[] {
       standalone_web: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
       standalone_cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
       web_cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+      cli_web: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI (./bin/octopus-web)' },
       cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
     };
     const entries = Object.entries(raw);
@@ -2408,8 +2409,11 @@ async function submitWorkspaceUpdate(overrides: Partial<WorkspaceState> = {}) {
     ...overrides,
   };
   const nextAgent = wf.agent_id.trim() || 'default';
-  const nextWsId = wf.workspace_id.trim() || 'default';
   const nextMode: 'public' | 'private' = wf.workspace_mode === 'private' ? 'private' : 'public';
+  const rawWsId = wf.workspace_id.trim();
+  const nextWsId =
+    rawWsId ||
+    (nextMode === 'public' ? 'public' : nextAgent !== 'default' ? nextAgent : 'private');
   state.workspaceForm = {
     agent_id: nextAgent,
     workspace_mode: nextMode,
@@ -2580,7 +2584,16 @@ document.addEventListener('click', async (ev) => {
     return;
   } else if (action === 'switch-ws-mode') {
     const nextMode = target.getAttribute('data-mode') === 'private' ? 'private' : 'public';
-    await submitWorkspaceUpdate({ workspace_mode: nextMode });
+    const currentWs = state.workspaceForm.workspace_id.trim();
+    const autoResetWs =
+      nextMode === 'public'
+        ? currentWs === '' || currentWs === 'private' || currentWs === state.workspaceForm.agent_id
+          ? 'public'
+          : currentWs
+        : currentWs === '' || currentWs === 'public' || currentWs === 'default'
+        ? ''
+        : currentWs;
+    await submitWorkspaceUpdate({ workspace_mode: nextMode, workspace_id: autoResetWs });
     return;
   } else if (action === 'apply-workspace') {
     await submitWorkspaceUpdate();

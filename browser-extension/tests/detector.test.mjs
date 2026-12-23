@@ -528,7 +528,7 @@ test("normalizeBridgeStatus extracts providers array alongside nodes, activeNode
   assert.equal(paiEnrollPayload.workdir, "/mnt/workspace");
   assert.equal(paiEnrollPayload.hourly_rate, 15.0);
   assert.equal(paiEnrollPayload.currency, "CNY");
-  assert.equal(paiEnrollPayload.role, "worker");
+  assert.equal(paiEnrollPayload.role, "direct");
 });
 
 test("buildEnrollPayload defaults visibility to 'public' and omits empty workspace_id", () => {

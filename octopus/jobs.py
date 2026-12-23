@@ -242,6 +242,9 @@ class JobManager:
         project: str = "default",
         experiment: str = "",
         auto_shutdown: bool = False,
+        owner_agent: str = "",
+        workspace_id: str = "public",
+        visibility: str = "public",
     ) -> RemoteJob:
         job_id = f"job-{uuid.uuid4().hex[:8]}"
         effective_workdir = workdir if workdir is not None else node.workdir
@@ -287,12 +290,23 @@ class JobManager:
             started_at=time.time(),
             finished_at=None,
             auto_shutdown=auto_shutdown,
+            owner_agent=owner_agent,
+            workspace_id=workspace_id,
+            visibility=visibility,
         )
         with self._lock, interprocess_lock(self.lock_path):
             self._load()
             self._jobs[job.job_id] = job
             self._save()
         return job
+
+    def upsert_job(self, job: RemoteJob) -> RemoteJob:
+        """Persist updated job metadata (such as cooperative ownership/visibility) to `jobs.json`."""
+        with self._lock, interprocess_lock(self.lock_path):
+            self._load()
+            self._jobs[job.job_id] = job
+            self._save()
+            return job
 
     async def launch_parallel_jobs(
         self,
@@ -317,6 +331,9 @@ class JobManager:
                     project=item.get("project", "default"),
                     experiment=item.get("experiment", ""),
                     auto_shutdown=bool(item.get("auto_shutdown", False)),
+                    owner_agent=str(item.get("owner_agent") or ""),
+                    workspace_id=str(item.get("workspace_id") or "public"),
+                    visibility=str(item.get("visibility") or "public"),
                 )
 
         return list(await asyncio.gather(*(_launch_one(t) for t in targets)))

@@ -106,6 +106,21 @@ def _is_allowed_origin(origin_val: str) -> bool:
     return bool(_EXTENSION_ORIGIN_RE.fullmatch(cleaned))
 
 
+def _is_same_server_origin(origin_val: str, server_port: int) -> bool:
+    """Return True only when `Origin` matches this `BridgeServer`'s own loopback port."""
+    cleaned = origin_val.strip()
+    if not cleaned:
+        return False
+    m = _LOOPBACK_ORIGIN_RE.fullmatch(cleaned)
+    if not m:
+        return False
+    port_str = m.group(1)
+    if port_str is None:
+        return server_port in (0, 80)
+    port_num = int(port_str)
+    return server_port == 0 or port_num == server_port
+
+
 def _parse_cookie_value(raw_cookie: str, cookie_name: str) -> str:
     if not raw_cookie:
         return ""
@@ -462,7 +477,8 @@ class BridgeServer:
             raise ValueError("ssh_command or host is required")
 
         req_node_id = str(payload.get("node_id") or "").strip() or None
-        role_in = str(payload.get("role") or "").strip()
+        raw_role_in = str(payload.get("role") or "").strip()
+        role_in = "direct" if raw_role_in == "worker" else raw_role_in
         raw_password = str(payload.get("password") or "")
         explicit_env_var = str(payload.get("password_env_var") or "").strip() or None
 
@@ -588,6 +604,30 @@ class BridgeServer:
             parsed.workspace_id = owner_ag or "private"
         else:
             parsed.workspace_id = "public"
+
+        if not bool(payload.get("force", False)):
+            try:
+                existing_node = self.registry.get_node(parsed.node_id)
+            except KeyError:
+                existing_node = None
+            if existing_node is not None:
+                from octopus.workspace import WorkspaceContext, check_cooperative_action
+
+                enroll_ctx = WorkspaceContext(
+                    agent_id=owner_ag or "browser-companion",
+                    workspace_mode=parsed.visibility,
+                    workspace_id=parsed.workspace_id,
+                )
+                conflict = check_cooperative_action(
+                    existing_node,
+                    enroll_ctx,
+                    action="enroll_overwrite_node",
+                    target_id=parsed.node_id,
+                    active_jobs=JobManager(self.data_dir).list_jobs(node_id=parsed.node_id),
+                    force=False,
+                )
+                if conflict is not None:
+                    raise PermissionError(conflict["message"])
 
         saved = self.registry.upsert_node(parsed)
 
@@ -788,6 +828,19 @@ class BridgeServer:
             )
             saved_s = StorageRegistry(self.data_dir).upsert_profile(prof_s)
             result_meta = {"profile": saved_s.to_dict()}
+        elif tool in ("octopus_app_set_workspace", "octopus_workspace_context"):
+            from octopus.workspace import WorkspaceContext, generate_mcp_client_configs
+
+            ws_ctx = WorkspaceContext(
+                agent_id=str(args.get("agent_id") or "default").strip() or "default",
+                workspace_mode=str(args.get("workspace_mode") or args.get("mode") or "public"),
+                workspace_id=str(args.get("workspace_id") or "").strip() or None,
+                include_public=args.get("include_public"),
+                include_foreign=args.get("include_foreign"),
+            )
+            extra["workspace"] = ws_ctx.to_dict()
+            extra["mcp_configs"] = generate_mcp_client_configs(ws_ctx, data_dir=self.data_dir)
+            result_meta = {"workspace": ws_ctx.to_dict()}
         else:
             raise ValueError(f"Unsupported standalone action: {tool}")
 
@@ -902,6 +955,7 @@ class BridgeServer:
                     {
                         "Set-Cookie": _format_session_cookie(self.token),
                         "Cache-Control": "no-store",
+                        "Referrer-Policy": "no-referrer",
                     },
                     None,
                     self._load_ui_html(),
@@ -909,12 +963,24 @@ class BridgeServer:
 
             hdr_or_cookie_tok = _extract_auth_token(headers, None)
             if self._verify_token(hdr_or_cookie_tok) and not query_tok:
-                return 200, {"Cache-Control": "no-store"}, None, self._load_ui_html()
+                return (
+                    200,
+                    {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                    None,
+                    self._load_ui_html(),
+                )
 
-            return 200, {"Cache-Control": "no-store"}, None, _LOGIN_PAGE_HTML
+            return (
+                200,
+                {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                None,
+                _LOGIN_PAGE_HTML,
+            )
 
         # 4. Local Session Bootstrap (`POST /api/v1/auth/session`)
         if upper_method == "POST" and route_path == "/api/v1/auth/session":
+            if has_origin and not _is_same_server_origin(origin_val, self.port):
+                return 403, {}, {"ok": False, "error": "Session cookie bootstrap requires same-port origin"}, None
             if len(raw_body.encode("utf-8")) > 1024 * 256:
                 return 400, {}, {"ok": False, "error": "Payload too large"}, None
             try:
@@ -934,8 +1000,20 @@ class BridgeServer:
                 None,
             )
 
-        # 5. Authenticated API Endpoints (accept `X-Octopus-Token` header OR `octopus_session` cookie)
-        provided = _extract_auth_token(headers, None)
+        # 5. Authenticated API Endpoints (`X-Octopus-Token` header OR same-port `octopus_session` cookie)
+        has_hdr_tok, hdr_tok = _lookup_header(headers, "x-octopus-token")
+        if has_hdr_tok and hdr_tok:
+            provided = hdr_tok
+        else:
+            # Ambient browser cookies are NOT port-isolated (RFC 6265): reject cross-port cookie riding!
+            if has_origin and not _is_same_server_origin(origin_val, self.port):
+                return (
+                    401,
+                    {},
+                    {"ok": False, "error": "Cross-port origin requires explicit X-Octopus-Token"},
+                    None,
+                )
+            provided = _extract_auth_token(headers, None)
         if not self._verify_token(provided):
             return 401, {}, {"ok": False, "error": "Invalid or missing X-Octopus-Token"}, None
 
@@ -1107,7 +1185,8 @@ class BridgeServer:
         if has_origin and _is_allowed_origin(origin_val):
             resp_headers["Access-Control-Allow-Origin"] = origin_val
             resp_headers["Vary"] = "Origin"
-            resp_headers["Access-Control-Allow-Credentials"] = "true"
+            if _is_same_server_origin(origin_val, self.port):
+                resp_headers["Access-Control-Allow-Credentials"] = "true"
             resp_headers["Access-Control-Allow-Headers"] = "Content-Type, X-Octopus-Token"
             resp_headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         elif not has_origin:
@@ -1137,7 +1216,33 @@ class BridgeServer:
                 return
 
             def _dispatch(self, method: str) -> None:
-                length = int(self.headers.get("Content-Length") or "0")
+                max_body_bytes = 256 * 1024
+                raw_len = self.headers.get("Content-Length")
+                length = 0
+                if raw_len is not None and str(raw_len).strip() != "":
+                    try:
+                        length = int(str(raw_len).strip())
+                    except ValueError:
+                        err_b = b'{"ok": false, "error": "Invalid Content-Length"}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                        self.close_connection = True
+                        return
+                    if length < 0 or length > max_body_bytes:
+                        err_b = b'{"ok": false, "error": "Payload too large"}'
+                        self.send_response(413)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                        self.close_connection = True
+                        return
+
                 raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
                 hdrs = {k: v for k, v in self.headers.items()}
                 status, resp_headers, raw_bytes = bridge.handle_http_request(method, self.path, hdrs, raw)

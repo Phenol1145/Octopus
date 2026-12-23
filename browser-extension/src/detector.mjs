@@ -326,7 +326,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -338,7 +338,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -350,7 +350,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -362,7 +362,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -374,7 +374,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -386,7 +386,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
   Object.freeze({
@@ -410,7 +410,7 @@ export const BUILTIN_PROVIDER_PROFILES = Object.freeze([
     default_billing_mode: "per_instance",
     default_hourly_rate: 0,
     default_auto_shutdown_on_idle: false,
-    default_role: "worker",
+    default_role: "direct",
     builtin: true,
   }),
 ]);
@@ -475,8 +475,8 @@ export function normalizeProviderProfile(raw) {
       raw.default_role ??
         raw.role ??
         builtinBase?.default_role ??
-        (providerId === "slurm" ? "slurm_login" : "worker")
-    ).trim() || "worker";
+        (providerId === "slurm" ? "slurm_login" : "direct")
+    ).trim() || "direct";
   const isBuiltin =
     typeof raw.builtin === "boolean"
       ? raw.builtin
@@ -996,9 +996,10 @@ export function buildEnrollPayload(form = {}, { pageUrl = "", providers = [] } =
     (form.billing_mode || profile?.default_billing_mode) === "per_gpu"
       ? "per_gpu"
       : "per_instance";
-  const role = String(
-    form.role || profile?.default_role || (provider === "slurm" ? "slurm_login" : "worker")
+  const rawRole = String(
+    form.role || profile?.default_role || (provider === "slurm" ? "slurm_login" : "direct")
   ).trim();
+  const role = rawRole === "worker" ? "direct" : rawRole;
 
   let budgetLimit = null;
   if (form.budget_limit !== undefined && form.budget_limit !== null && String(form.budget_limit).trim() !== "") {

@@ -376,6 +376,9 @@ class CostLedger:
         gpu_count: int = 1,
         started_at: float | None = None,
         notes: str = "",
+        owner_agent: str | None = None,
+        workspace_id: str | None = None,
+        visibility: str | None = None,
     ) -> BillingSession:
         """Open and persist a new active compute billing session using `node.cost_policy`."""
         with self._lock, interprocess_lock(self.lock_path):
@@ -383,6 +386,9 @@ class CostLedger:
             policy = node.cost_policy
             effective_gpus = policy.gpu_count_override or gpu_count
             ts = started_at if started_at is not None else time.time()
+            eff_owner = owner_agent if owner_agent is not None else (node.owner_agent or "")
+            eff_vis = visibility if visibility is not None else (node.visibility or "public")
+            eff_ws = workspace_id if workspace_id is not None else (node.workspace_id or "public")
             session = BillingSession(
                 session_id=self._new_session_id(),
                 node_id=node.node_id,
@@ -399,6 +405,9 @@ class CostLedger:
                 ended_at=None,
                 idle_seconds=0.0,
                 notes=notes,
+                owner_agent=eff_owner,
+                workspace_id=eff_ws,
+                visibility=eff_vis,
             )
             self._sessions.append(session)
             self._save_locked()
@@ -465,6 +474,9 @@ class CostLedger:
                     ended_at=None,
                     idle_seconds=0.0,
                     notes=notes,
+                    owner_agent=target.owner_agent,
+                    workspace_id=target.workspace_id,
+                    visibility=target.visibility,
                 )
                 self._sessions.append(storage_session)
                 self._save_locked()

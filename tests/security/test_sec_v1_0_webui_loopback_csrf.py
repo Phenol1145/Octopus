@@ -245,8 +245,38 @@ def test_sec_unauthenticated_401_block_and_httponly_samesite_cookie_bootstrap(tm
         )
         r_dash = conn.getresponse()
         dash_body = json.loads(r_dash.read().decode("utf-8"))
-        conn.close()
         assert r_dash.status == 200
         assert dash_body["ok"] is True
+
+        # 6. Cross-port localhost Origin (e.g. tunneled web app on localhost:8888) MUST NOT ride ambient cookie!
+        conn.request(
+            "GET",
+            "/api/v1/dashboard",
+            headers={
+                "Host": f"127.0.0.1:{srv.port}",
+                "Origin": "http://localhost:8888",
+                "Cookie": f"octopus_session={srv.token}",
+            },
+        )
+        r_cross_port = conn.getresponse()
+        _ = r_cross_port.read()
+        assert r_cross_port.status == 401
+        assert r_cross_port.getheader("Access-Control-Allow-Credentials") is None
+
+        # 7. Pre-auth oversized Content-Length (> 256 KiB) MUST be rejected with 413 immediately
+        conn.request(
+            "POST",
+            "/api/v1/action",
+            body="x",
+            headers={
+                "Host": f"127.0.0.1:{srv.port}",
+                "Content-Length": str(512 * 1024),
+                "Content-Type": "application/json",
+            },
+        )
+        r_big = conn.getresponse()
+        _ = r_big.read()
+        conn.close()
+        assert r_big.status == 413
     finally:
         srv.stop()
