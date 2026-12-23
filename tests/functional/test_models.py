@@ -188,3 +188,29 @@ def test_job_billing_storage_and_slurm_models_roundtrip():
         nodelist="gpu04",
     )
     assert SlurmJobStatus.from_dict(st.to_dict()) == st
+
+
+def test_v1_ownership_metadata_defaults_and_legacy_roundtrip():
+    node = ComputeNode.from_dict({"node_id": "n1", "host": "10.0.0.1"})
+    job = RemoteJob.from_dict({"job_id": "j1", "node_id": "n1", "name": "t", "command": "true"})
+    bill = BillingSession.from_dict({"session_id": "b1", "node_id": "n1"})
+    storage = StorageProfile.from_dict({"profile_id": "s1", "kind": "webdav"})
+
+    for rec in (node, job, bill, storage):
+        assert rec.owner_agent == ""
+        assert rec.workspace_id == "public"
+        assert rec.visibility == "public"
+
+    owned = ComputeNode(
+        node_id="n2",
+        host="10.0.0.2",
+        owner_agent="codex",
+        workspace_id="ws-codex",
+        visibility="private",
+    )
+    raw = owned.to_dict()
+    assert raw["owner_agent"] == "codex"
+    assert raw["workspace_id"] == "ws-codex"
+    assert raw["visibility"] == "private"
+    assert ComputeNode.from_dict(raw) == owned
+

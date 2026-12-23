@@ -7,6 +7,17 @@ import time
 from typing import Any
 
 
+def _normalize_ownership_dict(valid: dict[str, Any]) -> dict[str, Any]:
+    """Ensure legacy or null ownership fields fall back cleanly to v1.0 public defaults."""
+    if "owner_agent" in valid and valid["owner_agent"] is None:
+        valid["owner_agent"] = ""
+    if "workspace_id" in valid and not valid["workspace_id"]:
+        valid["workspace_id"] = "public"
+    if "visibility" in valid and not valid["visibility"]:
+        valid["visibility"] = "public"
+    return valid
+
+
 @dataclass
 class CostPolicy:
     hourly_rate: float = 0.0
@@ -108,6 +119,9 @@ class ComputeNode:
     lifecycle: LifecyclePolicy = field(default_factory=LifecyclePolicy)
     extra_ssh_opts: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    owner_agent: str = ""
+    workspace_id: str = "public"
+    visibility: str = "public"  # "public" | "private"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -120,7 +134,7 @@ class ComputeNode:
         raw = dict(data)
         cost = CostPolicy.from_dict(raw.pop("cost_policy", None))
         lifecycle = LifecyclePolicy.from_dict(raw.pop("lifecycle", None))
-        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        valid = _normalize_ownership_dict({k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
         return cls(cost_policy=cost, lifecycle=lifecycle, **valid)
 
 
@@ -240,13 +254,16 @@ class RemoteJob:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     auto_shutdown: bool = False
+    owner_agent: str = ""
+    workspace_id: str = "public"
+    visibility: str = "public"  # "public" | "private"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RemoteJob:
-        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        valid = _normalize_ownership_dict({k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         return cls(**valid)
 
 
@@ -267,13 +284,16 @@ class BillingSession:
     ended_at: float | None = None
     idle_seconds: float = 0.0
     notes: str = ""
+    owner_agent: str = ""
+    workspace_id: str = "public"
+    visibility: str = "public"  # "public" | "private"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BillingSession:
-        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        valid = _normalize_ownership_dict({k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         return cls(**valid)
 
 
@@ -287,13 +307,16 @@ class StorageProfile:
     rclone_remote: str = ""
     base_path: str = "/"
     notes: str = ""
+    owner_agent: str = ""
+    workspace_id: str = "public"
+    visibility: str = "public"  # "public" | "private"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StorageProfile:
-        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        valid = _normalize_ownership_dict({k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         return cls(**valid)
 
 
