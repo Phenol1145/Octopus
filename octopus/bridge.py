@@ -576,6 +576,19 @@ class BridgeServer:
         else:
             parsed.provider = target_pid
 
+        vis = str(payload.get("visibility") or "public").strip().lower()
+        parsed.visibility = "private" if vis == "private" else "public"
+        ws_id = str(payload.get("workspace_id") or "").strip()
+        owner_ag = str(payload.get("owner_agent") or "").strip()
+        if owner_ag:
+            parsed.owner_agent = owner_ag
+        if ws_id:
+            parsed.workspace_id = ws_id
+        elif parsed.visibility == "private":
+            parsed.workspace_id = owner_ag or "private"
+        else:
+            parsed.workspace_id = "public"
+
         saved = self.registry.upsert_node(parsed)
 
         billing_session_dict = None

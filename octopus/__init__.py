@@ -1,3 +1,3 @@
-"""Octopus: Multi-tentacle SSH Cloud Compute & Cost Accounting Plugin for Antigravity."""
+"""Octopus: Tool-Neutral Multi-Tentacle SSH/Colab/Slurm Cloud Compute & Cost Accounting Orchestrator."""
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"

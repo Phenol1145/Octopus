@@ -1,8 +1,8 @@
 {
   "name": "octopus",
   "displayName": "Octopus Cloud Compute",
-  "version": "0.2.0",
-  "description": "多触手云端算力编排插件：支持 OpenSSH / AutoDL / RunPod / Slurm 集群管理、GPU 实时探针、多实例并行分发、防断线后台作业、WebDAV/网盘直连与算力成本核算。",
+  "version": "1.0.0",
+  "description": "工具中立多触手云端算力编排与成本核算引擎：支持独立 Web-UI (127.0.0.1:27182)、基于合作的 public/private 多智能体工作空间身份隔离、OpenSSH / Colab / AutoDL / RunPod / Slurm 集群管理、防断线后台作业与 WebDAV/网盘直连。",
   "author": {
     "name": "Phenol1145",
     "url": "https://github.com/Phenol1145/Octopus"

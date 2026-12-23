@@ -14,7 +14,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
-from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer
+from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer, _slug_env_suffix, upsert_env_secret
 from octopus.colab import is_colab_cli_node, stop_colab_session
 from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
 from octopus.jobs import JobManager
@@ -39,6 +39,14 @@ from octopus.storage import CloudStorageBridge, StorageRegistry
 from octopus.sync import sync_files
 from octopus.telemetry import evaluate_idle_lifecycle, pick_idle_gpus, probe_fleet, probe_node
 from octopus.transport import SSHTransport
+from octopus.workspace import (
+    WorkspaceContext,
+    check_cooperative_action,
+    filter_visible_resources,
+    generate_mcp_client_configs,
+    should_skip_foreign_idle_shutdown,
+    stamp_ownership,
+)
 
 APP_URI = "ui://octopus/dashboard.html"
 
@@ -63,10 +71,20 @@ class OctopusContext:
         runner: Any = None,
         bridge_port: int = DEFAULT_BRIDGE_PORT,
         start_bridge: bool = True,
+        workspace_context: WorkspaceContext | None = None,
+        agent_id: str | None = None,
+        workspace_mode: str | None = None,
+        workspace_id: str | None = None,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.env_path = Path(env_path).expanduser()
+        self.workspace = workspace_context or WorkspaceContext.from_env_and_args(
+            agent_id=agent_id,
+            workspace_mode=workspace_mode,
+            workspace_id=workspace_id,
+        )
+        self.plugin_root = Path(__file__).resolve().parent.parent
         self.registry = NodeRegistry(self.data_dir)
         self.providers = ProviderRegistry(self.data_dir)
         self.runner = runner or SSHTransport(self.data_dir, env_path=self.env_path)
@@ -82,6 +100,7 @@ class OctopusContext:
             env_path=self.env_path,
             port=bridge_port,
             provider_registry=self.providers,
+            dashboard_provider=self.build_dashboard_state,
         )
         if start_bridge:
             self.bridge.start_in_thread()
@@ -103,6 +122,10 @@ class OctopusContext:
             idle_since_ts=self.idle_since_map.get(node.node_id),
             now_ts=now,
         )
+        if should_skip_foreign_idle_shutdown(node, self.workspace):
+            eval_res["should_shutdown"] = False
+            eval_res["alert"] = False
+            eval_res["reason"] = f"foreign/unclaimed node skipped by workspace '{self.workspace.workspace_id}'"
         self.idle_since_map[node.node_id] = eval_res.get("idle_since")
 
         if prev_ts is not None and tel.reachable:
@@ -110,27 +133,45 @@ class OctopusContext:
             self.ledger.record_telemetry_sample(node.node_id, bool(eval_res["is_idle"]), elapsed)
         return eval_res
 
+    def build_mcp_configs(self) -> dict[str, str]:
+        return generate_mcp_client_configs(
+            plugin_root=self.plugin_root,
+            data_dir=self.data_dir,
+            agent_id=self.workspace.agent_id,
+            workspace_mode=self.workspace.workspace_mode,
+            workspace_id=self.workspace.workspace_id,
+        )
+
     def build_dashboard_state(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-        nodes = self.registry.list_nodes()
+        all_nodes = self.registry.list_nodes()
+        nodes = filter_visible_resources(all_nodes, self.workspace)
+        visible_node_ids = {n.node_id for n in nodes}
         providers_list = self.providers.list_providers()
         idle_alerts = []
         for n in nodes:
             tel = self.latest_telemetry.get(n.node_id)
             if tel is not None:
-                idle_alerts.append(
-                    evaluate_idle_lifecycle(n, tel, idle_since_ts=self.idle_since_map.get(n.node_id))
-                )
+                alert_ev = evaluate_idle_lifecycle(n, tel, idle_since_ts=self.idle_since_map.get(n.node_id))
+                if should_skip_foreign_idle_shutdown(n, self.workspace):
+                    alert_ev["should_shutdown"] = False
+                    alert_ev["alert"] = False
+                idle_alerts.append(alert_ev)
+        visible_jobs = filter_visible_resources(self.jobs.list_jobs(), self.workspace)
+        visible_storage = filter_visible_resources(self.storage_registry.list_profiles(), self.workspace)
         payload: dict[str, Any] = {
             "nodes": [n.to_dict() for n in nodes],
             "providers": [p.to_dict() for p in providers_list],
-            "telemetry": {k: v.to_dict() for k, v in self.latest_telemetry.items()},
-            "jobs": [j.to_dict() for j in self.jobs.list_jobs()],
+            "telemetry": {k: v.to_dict() for k, v in self.latest_telemetry.items() if k in visible_node_ids},
+            "jobs": [j.to_dict() for j in visible_jobs],
             "cost": self.ledger.summarize(nodes=nodes, providers=providers_list),
             "catalog": GPU_PRICE_CATALOG,
-            "storage_profiles": [p.to_dict() for p in self.storage_registry.list_profiles()],
+            "storage_profiles": [p.to_dict() for p in visible_storage],
             "tunnels": self.runner.list_tunnels() if hasattr(self.runner, "list_tunnels") else [],
             "slurm_jobs": self.latest_slurm_jobs,
             "idle_alerts": idle_alerts,
+            "workspace": self.workspace.to_dict(),
+            "mcp_configs": self.build_mcp_configs(),
+            "advisory_conflict": None,
             "bridge": self.bridge.info(),
         }
         if extra:
@@ -161,8 +202,11 @@ def create_octopus_server(
     runner: Any = None,
     bridge_port: int | None = None,
     start_bridge: bool = True,
+    agent_id: str | None = None,
+    workspace_mode: str | None = None,
+    workspace_id: str | None = None,
 ) -> tuple[FastMCP, OctopusContext]:
-    resolved_data = Path(data_dir or os.environ.get("OCTOPUS_DATA_DIR") or "~/.gemini/octopus_data").expanduser()
+    resolved_data = Path(data_dir or os.environ.get("OCTOPUS_DATA_DIR") or "~/.octopus").expanduser()
     resolved_port = bridge_port if bridge_port is not None else int(os.environ.get("OCTOPUS_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
 
     ctx = OctopusContext(
@@ -171,6 +215,9 @@ def create_octopus_server(
         runner=runner,
         bridge_port=resolved_port,
         start_bridge=start_bridge,
+        agent_id=agent_id,
+        workspace_mode=workspace_mode,
+        workspace_id=workspace_id,
     )
 
     mcp = FastMCP(
@@ -209,6 +256,35 @@ def create_octopus_server(
             f"{state['cost'].get('active_session_count', 0)} active billing session(s)."
         )
         return _tool_result(msg, state)
+
+    @mcp.tool()
+    def octopus_workspace_context(
+        action: str = "get",
+        workspace_mode: str | None = None,
+        workspace_id: str | None = None,
+        agent_id: str | None = None,
+        include_public: bool | None = None,
+        include_foreign: bool | None = None,
+    ) -> dict[str, Any]:
+        """Inspect or dynamically declare the active MCP cooperative workspace context (`public` vs `private`)."""
+        has_updates = any(
+            v is not None
+            for v in (workspace_mode, workspace_id, agent_id, include_public, include_foreign)
+        )
+        if action.strip().lower() == "set" or has_updates:
+            ctx.workspace.update(
+                agent_id=agent_id,
+                workspace_mode=workspace_mode,
+                workspace_id=workspace_id,
+                include_public=include_public,
+                include_foreign=include_foreign,
+            )
+        return {
+            "ok": True,
+            "workspace": ctx.workspace.to_dict(),
+            "mcp_configs": ctx.build_mcp_configs(),
+            "web_console_url": ctx.bridge.url,
+        }
 
     @mcp.tool()
     def octopus_provider_list(category: str | None = None) -> dict[str, Any]:
@@ -414,6 +490,8 @@ def create_octopus_server(
         auto_shutdown_on_idle: bool | None = None,
         idle_timeout_minutes: int | None = None,
         shutdown_command: str = "",
+        visibility: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Register or update an SSH / AutoDL / RunPod / Vast.ai / Slurm / custom-provider compute node.
 
@@ -527,6 +605,26 @@ def create_octopus_server(
         else:
             node.provider = target_pid
 
+        try:
+            existing_node = ctx.registry.get_node(node.node_id)
+        except KeyError:
+            existing_node = None
+
+        if existing_node is not None:
+            conflict = check_cooperative_action(
+                existing_node,
+                ctx.workspace,
+                action="overwrite_node",
+                target_id=node.node_id,
+                active_jobs=ctx.jobs.list_jobs(node_id=node.node_id),
+                force=force,
+            )
+            if conflict is not None:
+                return {"ok": False, **conflict}
+
+        vis_override = visibility.strip().lower() if visibility.strip() else None
+        stamp_ownership(node, ctx.workspace, visibility_override=vis_override)
+
         saved = ctx.registry.upsert_node(node)
         return {"ok": True, "node": saved.to_dict()}
 
@@ -566,18 +664,41 @@ def create_octopus_server(
         tag: str | None = None,
         role: str | None = None,
         provider: str | None = None,
+        include_public: bool | None = None,
+        include_foreign: bool | None = None,
     ) -> dict[str, Any]:
-        """List registered Octopus compute nodes with optional tag, role, or provider filter."""
-        nodes = ctx.registry.list_nodes(tag=tag, role=role, provider=provider)
+        """List registered Octopus compute nodes scoped to the active `public`/`private` workspace."""
+        raw_nodes = ctx.registry.list_nodes(tag=tag, role=role, provider=provider)
+        nodes = filter_visible_resources(
+            raw_nodes,
+            ctx.workspace,
+            include_public=include_public,
+            include_foreign=include_foreign,
+        )
         return {
             "count": len(nodes),
             "nodes": [n.to_dict() for n in nodes],
+            "workspace": ctx.workspace.to_dict(),
             "bridge_url": ctx.bridge.url,
         }
 
     @mcp.tool()
-    def octopus_remove_node(node_id: str) -> dict[str, Any]:
-        """Remove a compute node from the Octopus registry."""
+    def octopus_remove_node(node_id: str, force: bool = False) -> dict[str, Any]:
+        """Remove a compute node from the Octopus registry (respecting cooperative multi-agent ownership unless force=True)."""
+        try:
+            existing = ctx.registry.get_node(node_id)
+        except KeyError:
+            return {"ok": False, "node_id": node_id}
+        conflict = check_cooperative_action(
+            existing,
+            ctx.workspace,
+            action="remove_node",
+            target_id=node_id,
+            active_jobs=ctx.jobs.list_jobs(node_id=node_id),
+            force=force,
+        )
+        if conflict is not None:
+            return {"ok": False, **conflict}
         removed = ctx.registry.remove_node(node_id)
         return {"ok": removed, "node_id": node_id}
 
@@ -604,12 +725,19 @@ def create_octopus_server(
         node_id: str | None = None,
         need_gpus: int = 1,
         min_free_mib: float = 4096.0,
+        include_public: bool | None = None,
+        include_foreign: bool | None = None,
     ) -> dict[str, Any]:
-        """Probe NVIDIA GPUs (`nvidia-smi`), VRAM, utilization, CPU/RAM/disk, and idle-burn status across one node or the entire fleet."""
+        """Probe NVIDIA GPUs (`nvidia-smi`), VRAM, utilization, CPU/RAM/disk, and idle-burn status across one node or the visible workspace fleet."""
         if node_id:
             nodes = [ctx.registry.get_node(node_id)]
         else:
-            nodes = ctx.registry.list_nodes()
+            nodes = filter_visible_resources(
+                ctx.registry.list_nodes(),
+                ctx.workspace,
+                include_public=include_public,
+                include_foreign=include_foreign,
+            )
 
         if not nodes:
             return {"nodes_probed": 0, "results": []}
@@ -635,9 +763,20 @@ def create_octopus_server(
         node_id: str,
         keep_storage_billing: bool = False,
         execute_remote_shutdown: bool = True,
+        force: bool = False,
     ) -> dict[str, Any]:
-        """Stop active compute billing and execute the node's shutdown/release hook to prevent idle GPU charges."""
+        """Stop active compute billing and execute the node's shutdown/release hook (respecting cooperative ownership unless force=True)."""
         node = ctx.registry.get_node(node_id)
+        conflict = check_cooperative_action(
+            node,
+            ctx.workspace,
+            action="shutdown_node",
+            target_id=node_id,
+            active_jobs=ctx.jobs.list_jobs(node_id=node_id),
+            force=force,
+        )
+        if conflict is not None:
+            return {"ok": False, **conflict}
         closed_or_switched = []
         if keep_storage_billing and node.cost_policy.stopped_storage_hourly_rate > 0:
             for s in ctx.ledger.list_sessions(active_only=True):
@@ -754,9 +893,21 @@ def create_octopus_server(
         experiment: str = "",
         auto_shutdown: bool = False,
         start_billing: bool = True,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Launch a disconnect-safe detached background job (`tmux` with `nohup` fallback) and optionally start GPU cost tracking."""
         node = ctx.registry.get_node(node_id)
+        if auto_shutdown:
+            conflict = check_cooperative_action(
+                node,
+                ctx.workspace,
+                action="launch_job_auto_shutdown",
+                target_id=node_id,
+                active_jobs=ctx.jobs.list_jobs(node_id=node_id),
+                force=force,
+            )
+            if conflict is not None:
+                return {"ok": False, **conflict}
         job = await ctx.jobs.launch_job(
             node=node,
             runner=ctx.runner,
@@ -769,6 +920,8 @@ def create_octopus_server(
             experiment=experiment,
             auto_shutdown=auto_shutdown,
         )
+        stamp_ownership(job, ctx.workspace)
+        ctx.jobs.upsert_job(job) if hasattr(ctx.jobs, "upsert_job") else None
         billing_sess = None
         if start_billing and node.cost_policy.hourly_rate > 0:
             active_for_node = [s for s in ctx.ledger.list_sessions(active_only=True) if s.node_id == node_id]
@@ -837,6 +990,8 @@ def create_octopus_server(
         job_id: str | None = None,
         node_id: str | None = None,
         refresh_running: bool = True,
+        include_public: bool | None = None,
+        include_foreign: bool | None = None,
     ) -> dict[str, Any]:
         """Check and refresh status (`running`, `succeeded`, `failed`, `stopped`) of detached remote jobs."""
         if job_id:
@@ -846,7 +1001,12 @@ def create_octopus_server(
                 j = await ctx.jobs.refresh_job(job_id, node, ctx.runner)
             return {"jobs": [j.to_dict()]}
 
-        all_jobs = ctx.jobs.list_jobs(node_id=node_id)
+        all_jobs = filter_visible_resources(
+            ctx.jobs.list_jobs(node_id=node_id),
+            ctx.workspace,
+            include_public=include_public,
+            include_foreign=include_foreign,
+        )
         out = []
         for j in all_jobs:
             if refresh_running and j.status == "running":
@@ -867,9 +1027,18 @@ def create_octopus_server(
         return {"job_id": job_id, "node_id": job.node_id, "lines": lines, "logs": text}
 
     @mcp.tool()
-    async def octopus_stop_job(job_id: str) -> dict[str, Any]:
-        """Stop/kill a running detached remote job."""
+    async def octopus_stop_job(job_id: str, force: bool = False) -> dict[str, Any]:
+        """Stop/kill a running detached remote job (respecting cooperative ownership unless force=True)."""
         job = ctx.jobs.get_job(job_id)
+        conflict = check_cooperative_action(
+            job,
+            ctx.workspace,
+            action="stop_job",
+            target_id=job_id,
+            force=force,
+        )
+        if conflict is not None:
+            return {"ok": False, **conflict}
         node = ctx.registry.get_node(job.node_id)
         updated = await ctx.jobs.stop_job(job_id, node, ctx.runner)
         return {"ok": True, "job": updated.to_dict()}
@@ -924,13 +1093,23 @@ def create_octopus_server(
             base_path=base_path,
             notes=notes,
         )
+        stamp_ownership(prof, ctx.workspace)
         saved = ctx.storage_registry.upsert_profile(prof)
         return {"ok": True, "profile": saved.to_dict()}
 
     @mcp.tool()
-    def octopus_storage_list() -> dict[str, Any]:
-        """List registered WebDAV and cloud-drive storage profiles."""
-        return {"profiles": [p.to_dict() for p in ctx.storage_registry.list_profiles()]}
+    def octopus_storage_list(
+        include_public: bool | None = None,
+        include_foreign: bool | None = None,
+    ) -> dict[str, Any]:
+        """List registered WebDAV and cloud-drive storage profiles scoped to the active workspace."""
+        profs = filter_visible_resources(
+            ctx.storage_registry.list_profiles(),
+            ctx.workspace,
+            include_public=include_public,
+            include_foreign=include_foreign,
+        )
+        return {"profiles": [p.to_dict() for p in profs]}
 
     @mcp.tool()
     async def octopus_webdav_list(
@@ -1266,7 +1445,32 @@ def create_octopus_server(
         return _tool_result(f"Saved provider {saved.display_name}", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_set_workspace(
+        agent_id: str = "",
+        workspace_mode: str = "public",
+        workspace_id: str = "",
+        include_public: bool = False,
+        include_foreign: bool = False,
+    ) -> CallToolResult:
+        ctx.workspace.update(
+            agent_id=agent_id.strip() or None,
+            workspace_mode=workspace_mode,
+            workspace_id=workspace_id.strip() or None,
+            include_public=include_public,
+            include_foreign=include_foreign,
+        )
+        return _tool_result(
+            f"Workspace set to {ctx.workspace.workspace_mode} ({ctx.workspace.workspace_id})",
+            ctx.build_dashboard_state(),
+        )
+
+    @mcp.tool(meta=APP_ONLY_META)
     def octopus_app_remove_provider(provider_id: str) -> CallToolResult:
+        ctx.providers.remove_provider(provider_id)
+        return _tool_result(f"Removed provider {provider_id}", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_delete_provider(provider_id: str) -> CallToolResult:
         ctx.providers.remove_provider(provider_id)
         return _tool_result(f"Removed provider {provider_id}", ctx.build_dashboard_state())
 
@@ -1301,6 +1505,7 @@ def create_octopus_server(
         node_id: str | None = None,
         identity_file: str | None = None,
         password_env_var: str | None = None,
+        password: str = "",
         proxy_jump: str | None = None,
         role: str = "",
         workdir: str = "",
@@ -1309,15 +1514,22 @@ def create_octopus_server(
         billing_mode: str = "",
         budget_limit: float | None = None,
         auto_shutdown_on_idle: bool | None = None,
+        visibility: str = "",
+        force: bool = False,
     ) -> CallToolResult:
-        octopus_add_node(
+        eff_pw_var = password_env_var
+        if password:
+            slug_base = node_id or host or ssh_command or "NODE"
+            eff_pw_var = eff_pw_var or f"OCTOPUS_SSH_PASS_{_slug_env_suffix(slug_base)}"
+            upsert_env_secret(ctx.env_path, eff_pw_var, password)
+        res = octopus_add_node(
             ssh_command=ssh_command,
             node_id=node_id,
             host=host,
             user=user,
             port=port,
             identity_file=identity_file,
-            password_env_var=password_env_var,
+            password_env_var=eff_pw_var,
             proxy_jump=proxy_jump,
             role=role,
             provider=provider,
@@ -1327,25 +1539,94 @@ def create_octopus_server(
             billing_mode=billing_mode,
             budget_limit=budget_limit,
             auto_shutdown_on_idle=auto_shutdown_on_idle,
+            visibility=visibility,
+            force=force,
         )
+        if res.get("advisory_conflict"):
+            retry_args = {
+                "provider": provider,
+                "ssh_command": ssh_command,
+                "host": host,
+                "port": port,
+                "user": user,
+                "node_id": node_id,
+                "identity_file": identity_file,
+                "password_env_var": eff_pw_var,
+                "proxy_jump": proxy_jump,
+                "role": role,
+                "workdir": workdir,
+                "hourly_rate": hourly_rate,
+                "currency": currency,
+                "billing_mode": billing_mode,
+                "budget_limit": budget_limit,
+                "auto_shutdown_on_idle": auto_shutdown_on_idle,
+                "visibility": visibility,
+            }
+            return _tool_result(
+                res.get("message", "Cooperative conflict"),
+                ctx.build_dashboard_state(
+                    {
+                        "advisory_conflict": {
+                            **res,
+                            "node_id": res.get("target_id", node_id),
+                            "retry_tool": "octopus_app_add_node",
+                            "retry_args": retry_args,
+                        }
+                    }
+                ),
+            )
         return _tool_result("Added node", ctx.build_dashboard_state())
+
+    @mcp.tool(meta=APP_ONLY_META)
+    def octopus_app_remove_node(node_id: str, force: bool = False) -> CallToolResult:
+        res = octopus_remove_node(node_id=node_id, force=force)
+        if res.get("advisory_conflict"):
+            return _tool_result(
+                res.get("message", "Cooperative conflict"),
+                ctx.build_dashboard_state(
+                    {
+                        "advisory_conflict": {
+                            **res,
+                            "node_id": node_id,
+                            "retry_tool": "octopus_app_remove_node",
+                            "retry_args": {"node_id": node_id},
+                        }
+                    }
+                ),
+            )
+        return _tool_result(f"Removed {node_id}", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
     def octopus_app_toggle_billing(node_id: str, active: bool) -> CallToolResult:
         if active:
             node = ctx.registry.get_node(node_id)
-            ctx.ledger.start_session(node)
+            sess = ctx.ledger.start_session(node)
+            stamp_ownership(sess, ctx.workspace)
         else:
             ctx.ledger.stop_session(node_id=node_id)
         return _tool_result("Updated billing", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
-    async def octopus_app_shutdown_node(node_id: str) -> CallToolResult:
-        await octopus_shutdown_node(node_id=node_id)
+    async def octopus_app_shutdown_node(node_id: str, force: bool = False) -> CallToolResult:
+        res = await octopus_shutdown_node(node_id=node_id, force=force)
+        if res.get("advisory_conflict"):
+            return _tool_result(
+                res.get("message", "Cooperative conflict"),
+                ctx.build_dashboard_state(
+                    {
+                        "advisory_conflict": {
+                            **res,
+                            "node_id": node_id,
+                            "retry_tool": "octopus_app_shutdown_node",
+                            "retry_args": {"node_id": node_id},
+                        }
+                    }
+                ),
+            )
         return _tool_result(f"Shutdown {node_id}", ctx.build_dashboard_state())
 
     @mcp.tool(meta=APP_ONLY_META)
-    async def octopus_app_job_action(job_id: str, action: str) -> CallToolResult:
+    async def octopus_app_job_action(job_id: str, action: str, force: bool = False) -> CallToolResult:
         job = ctx.jobs.get_job(job_id)
         node = ctx.registry.get_node(job.node_id)
         extra: dict[str, Any] = {}
@@ -1354,7 +1635,14 @@ def create_octopus_server(
         elif action == "tail":
             extra["log_output"] = await ctx.jobs.tail_logs(job_id, node, ctx.runner, lines=100)
         elif action == "stop":
-            await ctx.jobs.stop_job(job_id, node, ctx.runner)
+            stop_res = await octopus_stop_job(job_id=job_id, force=force)
+            if stop_res.get("advisory_conflict"):
+                extra["advisory_conflict"] = {
+                    **stop_res,
+                    "job_id": job_id,
+                    "retry_tool": "octopus_app_job_action",
+                    "retry_args": {"job_id": job_id, "action": "stop"},
+                }
         return _tool_result(f"Job {action}", ctx.build_dashboard_state(extra))
 
     @mcp.tool(meta=APP_ONLY_META)
@@ -1386,6 +1674,10 @@ def create_octopus_server(
         ctx.runner.stop_tunnel(tunnel_id)
         return _tool_result("Stopped tunnel", ctx.build_dashboard_state())
 
+    async def _server_action_handler(tool: str, args: dict[str, Any]) -> Any:
+        return await mcp.call_tool(tool, args)
+
+    ctx.bridge.action_handler = _server_action_handler
     return mcp, ctx
 
 
@@ -1394,9 +1686,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description="Octopus Cloud Compute FastMCP Server")
-    parser.add_argument("--data-dir", default=os.environ.get("OCTOPUS_DATA_DIR", "~/.gemini/octopus_data"))
+    parser.add_argument("--data-dir", default=os.environ.get("OCTOPUS_DATA_DIR", "~/.octopus"))
     parser.add_argument("--env-path", default="~/.env")
     parser.add_argument("--bridge-port", type=int, default=int(os.environ.get("OCTOPUS_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT))))
+    parser.add_argument("--agent-id", default=os.environ.get("OCTOPUS_AGENT_ID"))
+    parser.add_argument("--workspace-mode", default=os.environ.get("OCTOPUS_WORKSPACE_MODE"))
+    parser.add_argument("--workspace-id", default=os.environ.get("OCTOPUS_WORKSPACE_ID"))
     parser.add_argument("--no-bridge", action="store_true")
     parser.add_argument("--print-bridge-token", action="store_true", help="Print the local browser extension pairing token and exit")
     args = parser.parse_args(argv)
@@ -1406,6 +1701,9 @@ def main(argv: list[str] | None = None) -> None:
         env_path=args.env_path,
         bridge_port=args.bridge_port,
         start_bridge=not args.no_bridge and not args.print_bridge_token,
+        agent_id=args.agent_id,
+        workspace_mode=args.workspace_mode,
+        workspace_id=args.workspace_id,
     )
     if args.print_bridge_token:
         sys.stdout.write(ctx.bridge.token + "\n")

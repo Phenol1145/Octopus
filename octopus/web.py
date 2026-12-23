@@ -53,19 +53,6 @@ def create_web_server(
                 "octopus_app_delete_provider": "octopus_app_remove_provider",
             }
             resolved_tool = alias_map.get(tool, tool)
-            if resolved_tool == "octopus_app_remove_node":
-                nid = str(args.get("node_id") or "").strip()
-                if not nid:
-                    raise ValueError("node_id is required")
-                removed = ctx.registry.remove_node(nid)
-                state = ctx.build_dashboard_state()
-                return {
-                    "ok": True,
-                    "tool": tool,
-                    "result": {"node_id": nid, "removed": removed},
-                    "state": state,
-                    "structuredContent": state,
-                }
             return await mcp.call_tool(resolved_tool, args)
 
         bridge.action_handler = _mcp_action_handler

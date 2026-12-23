@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "octopus-compute"
-version = "0.2.0"
-description = "Octopus: Multi-tentacle SSH Cloud Compute, GPU Telemetry, Slurm, WebDAV/Cloud-Drive & Cost Accounting Plugin for Antigravity"
+version = "1.0.0"
+description = "Octopus: Tool-neutral Multi-tentacle SSH/Colab/Slurm Cloud Compute, Standalone Web-UI, Cooperative Multi-Agent Workspace Isolation & Cost Accounting Orchestrator"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"

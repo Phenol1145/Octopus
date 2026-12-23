@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Octopus Cloud Compute Companion",
-  "version": "0.2.0",
-  "description": "Zero-copy SSH GPU node enrollment, in-page Shadow-DOM cost/lifecycle configuration, and secure localhost bridge for Antigravity Octopus.",
+  "version": "1.0.0",
+  "description": "Zero-copy SSH GPU node enrollment, cooperative public/private workspace tagging, in-page Shadow-DOM cost/lifecycle configuration, and secure localhost bridge for Octopus.",
   "permissions": [
     "storage",
     "activeTab",

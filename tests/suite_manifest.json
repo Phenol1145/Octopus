@@ -40,6 +40,24 @@
           "tests/security/test_sec_v0_2_bridge_and_dotenv_hardening.py"
         ]
       }
+    },
+    {
+      "version": "1.0.0",
+      "summary": "Tool-neutral standalone Web-UI (bin/octopus-web & BridgeServer), cooperative public/private MCP workspace identity isolation, multi-client re-entrant flock coexistence, and dual-transport MCP App + MV3 visibility controls",
+      "unit_groups": {
+        "functional": [
+          "tests/functional/test_v1_0_workspace_isolation.py",
+          "tests/functional/test_flock_and_webui.py",
+          "tests/functional/test_v1_0_server_and_webui_e2e.py"
+        ],
+        "performance": [
+          "tests/performance/test_perf_v1_0_flock_and_webui.py"
+        ],
+        "security": [
+          "tests/security/test_sec_v1_0_cooperative_isolation.py",
+          "tests/security/test_sec_v1_0_webui_loopback_csrf.py"
+        ]
+      }
     }
   ]
 }
