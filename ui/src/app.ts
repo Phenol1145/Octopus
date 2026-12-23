@@ -4,7 +4,27 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-type TabKey = 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage';
+type TabKey = 'nodes' | 'providers' | 'jobs' | 'cost' | 'storage' | 'mcp';
+type TransportMode = 'mcp' | 'http';
+
+interface WorkspaceState {
+  agent_id: string;
+  workspace_mode: 'public' | 'private';
+  workspace_id: string;
+  include_public: boolean;
+  include_foreign: boolean;
+}
+
+interface AdvisoryConflict {
+  message?: string;
+  owner_agent?: string;
+  current_agent?: string;
+  node_id?: string;
+  job_id?: string;
+  action?: string;
+  retry_tool: string;
+  retry_args?: Record<string, unknown>;
+}
 
 interface DashboardState {
   nodes: any[];
@@ -18,6 +38,9 @@ interface DashboardState {
   slurm_jobs: any[];
   idle_alerts: any[];
   bridge?: { url?: string; port?: number; token?: string; running?: boolean };
+  workspace?: Partial<WorkspaceState>;
+  advisory_conflict?: AdvisoryConflict | null;
+  mcp_configs?: any;
 }
 
 interface NodeFormState {
@@ -29,6 +52,8 @@ interface NodeFormState {
   node_id: string;
   identity_file: string;
   password_env_var: string;
+  password: string;
+  visibility: 'public' | 'private';
   proxy_jump: string;
   role: string;
   workdir: string;
@@ -37,6 +62,46 @@ interface NodeFormState {
   billing_mode: string;
   budget_limit: string;
   auto_shutdown_on_idle: boolean;
+}
+
+let standaloneAuthToken = '';
+
+function extractAndScrubUrlToken(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const tok = params.get('token');
+    if (tok !== null) {
+      if (tok.trim()) {
+        standaloneAuthToken = tok.trim();
+      }
+      window.history.replaceState({}, document.title, window.location.pathname);
+      return true;
+    }
+  } catch {
+    // Ignore inside restricted sandboxed frames
+  }
+  return false;
+}
+
+const hadUrlToken = extractAndScrubUrlToken();
+
+function detectStandaloneHttpTransport(): boolean {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol || '';
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('transport') === 'mcp') return false;
+    if (params.get('transport') === 'http' || hadUrlToken) return true;
+  } catch {
+    // ignore
+  }
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
 }
 
 interface ProviderFormState {
@@ -189,6 +254,16 @@ const FALLBACK_PROVIDERS: any[] = [
   },
 ];
 
+function createDefaultWorkspaceState(): WorkspaceState {
+  return {
+    agent_id: 'default',
+    workspace_mode: 'public',
+    workspace_id: 'default',
+    include_public: true,
+    include_foreign: false,
+  };
+}
+
 function createDefaultNodeForm(): NodeFormState {
   const p = FALLBACK_PROVIDERS[0];
   return {
@@ -200,6 +275,8 @@ function createDefaultNodeForm(): NodeFormState {
     node_id: '',
     identity_file: p.default_identity_file || '',
     password_env_var: p.default_password_env_var || '',
+    password: '',
+    visibility: 'public',
     proxy_jump: p.default_proxy_jump || '',
     role: p.default_role || 'direct',
     workdir: p.default_workdir || '/root/autodl-tmp',
@@ -239,9 +316,16 @@ function createEmptyProviderForm(): ProviderFormState {
 }
 
 const state: {
+  transport: TransportMode;
+  standaloneTheme: 'dark' | 'light';
+  needsHttpToken: boolean;
+  httpTokenDraft: string;
   tab: TabKey;
   loading: boolean;
   statusMsg: string;
+  copiedMcpId: string;
+  workspaceFormDirty: boolean;
+  workspaceForm: WorkspaceState;
   showAddNode: boolean;
   nodeFormDirty: boolean;
   nodeForm: NodeFormState;
@@ -260,9 +344,16 @@ const state: {
   estHours: number;
   data: DashboardState;
 } = {
+  transport: detectStandaloneHttpTransport() ? 'http' : 'mcp',
+  standaloneTheme: 'dark',
+  needsHttpToken: false,
+  httpTokenDraft: '',
   tab: 'nodes',
   loading: false,
   statusMsg: '',
+  copiedMcpId: '',
+  workspaceFormDirty: false,
+  workspaceForm: createDefaultWorkspaceState(),
   showAddNode: false,
   nodeFormDirty: false,
   nodeForm: createDefaultNodeForm(),
@@ -299,12 +390,58 @@ const state: {
     tunnels: [],
     slurm_jobs: [],
     idle_alerts: [],
+    workspace: createDefaultWorkspaceState(),
+    advisory_conflict: null,
+    mcp_configs: null,
   },
 };
 
-const app = new App({ name: 'Octopus Compute', version: '0.2.0' }, {});
+const app = new App({ name: 'Octopus Compute', version: '1.0.0' }, {});
 let canMessage = false;
 let canContext = false;
+
+function initStandaloneTheme() {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.add('standalone-web');
+  let preferred: 'dark' | 'light' = 'dark';
+  try {
+    const saved = window.localStorage?.getItem('octopus-web-theme');
+    if (saved === 'light' || saved === 'dark') {
+      preferred = saved;
+    } else if (window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      preferred = 'light';
+    }
+  } catch {
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      preferred = 'light';
+    }
+  }
+  state.standaloneTheme = preferred;
+  document.documentElement.setAttribute('data-theme', preferred);
+}
+
+function toggleStandaloneTheme() {
+  const next: 'dark' | 'light' = state.standaloneTheme === 'dark' ? 'light' : 'dark';
+  state.standaloneTheme = next;
+  document.documentElement.setAttribute('data-theme', next);
+  try {
+    window.localStorage?.setItem('octopus-web-theme', next);
+  } catch {
+    // ignore storage errors
+  }
+  render();
+}
+
+function getEffectiveWorkspace(): WorkspaceState {
+  const raw = state.data.workspace || {};
+  return {
+    agent_id: String(raw.agent_id || 'default').trim() || 'default',
+    workspace_mode: raw.workspace_mode === 'private' ? 'private' : 'public',
+    workspace_id: String(raw.workspace_id || 'default').trim() || 'default',
+    include_public: raw.include_public !== undefined ? Boolean(raw.include_public) : true,
+    include_foreign: raw.include_foreign !== undefined ? Boolean(raw.include_foreign) : false,
+  };
+}
 
 function esc(v: unknown): string {
   return String(v ?? '')
@@ -395,6 +532,10 @@ function applyProviderToNodeForm(providerId: string, resetConnectionInputs = fal
     node_id: resetConnectionInputs ? '' : state.nodeForm.node_id,
     identity_file: p.default_identity_file || '',
     password_env_var: p.default_password_env_var || '',
+    password: resetConnectionInputs ? '' : state.nodeForm.password,
+    visibility: resetConnectionInputs
+      ? getEffectiveWorkspace().workspace_mode
+      : state.nodeForm.visibility || getEffectiveWorkspace().workspace_mode,
     proxy_jump: p.default_proxy_jump || '',
     role: inferredRole,
     workdir: p.default_workdir || '~/workspace',
@@ -589,6 +730,67 @@ function mergePayload(payload: any) {
   if (Array.isArray(payload.slurm_jobs)) state.data.slurm_jobs = payload.slurm_jobs;
   if (Array.isArray(payload.idle_alerts)) state.data.idle_alerts = payload.idle_alerts;
   if (payload.bridge && typeof payload.bridge === 'object') state.data.bridge = payload.bridge;
+  if (payload.workspace && typeof payload.workspace === 'object') {
+    state.data.workspace = { ...state.data.workspace, ...payload.workspace };
+    if (!state.workspaceFormDirty) {
+      state.workspaceForm = getEffectiveWorkspace();
+    }
+    if (!state.nodeFormDirty) {
+      state.nodeForm.visibility = getEffectiveWorkspace().workspace_mode;
+    }
+  }
+  if (payload.mcp_configs !== undefined) {
+    state.data.mcp_configs = payload.mcp_configs;
+  }
+  state.data.advisory_conflict = payload.advisory_conflict || null;
+}
+
+function buildStandaloneHeaders(jsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (jsonBody) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (standaloneAuthToken) {
+    headers['X-Octopus-Token'] = standaloneAuthToken;
+  }
+  return headers;
+}
+
+async function bootstrapStandaloneDashboard() {
+  state.loading = true;
+  state.statusMsg = 'Connecting to Octopus Web Console...';
+  render();
+  try {
+    const httpRes = await fetch('/api/v1/dashboard', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: buildStandaloneHeaders(false),
+    });
+    const resp: any = await httpRes.json().catch(() => ({}));
+    if (httpRes.status === 401 || httpRes.status === 403) {
+      state.needsHttpToken = true;
+      state.statusMsg = `Error: ${resp?.error || '需要本机 Octopus Pairing Token 授权'}`;
+      return;
+    }
+    state.needsHttpToken = false;
+    const dashState = resp?.state && typeof resp.state === 'object' ? resp.state : resp;
+    if (dashState && typeof dashState === 'object') {
+      mergePayload(dashState);
+    }
+    if (!httpRes.ok || resp?.ok === false) {
+      const errTxt = resp?.error || resp?.detail || resp?.message || `HTTP ${httpRes.status}`;
+      state.statusMsg = `Error: ${errTxt}`;
+    } else {
+      state.statusMsg = '';
+    }
+  } catch (err: any) {
+    state.statusMsg = `Error: ${err?.message || String(err)}`;
+  } finally {
+    state.loading = false;
+    render();
+  }
 }
 
 async function callTool(name: string, args: Record<string, unknown> = {}) {
@@ -596,6 +798,55 @@ async function callTool(name: string, args: Record<string, unknown> = {}) {
   state.statusMsg = `Running ${name}...`;
   render();
   try {
+    if (state.transport === 'http') {
+      const httpRes = await fetch('/api/v1/action', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildStandaloneHeaders(true),
+        body: JSON.stringify({ tool: name, args }),
+      });
+      const resp: any = await httpRes.json().catch(() => ({}));
+      if (httpRes.status === 401 || httpRes.status === 403) {
+        state.needsHttpToken = true;
+      } else if (httpRes.ok) {
+        state.needsHttpToken = false;
+      }
+      const nextState =
+        resp?.state && typeof resp.state === 'object'
+          ? resp.state
+          : resp?.structuredContent && typeof resp.structuredContent === 'object'
+          ? resp.structuredContent
+          : null;
+      if (nextState) {
+        if (resp?.advisory_conflict && nextState.advisory_conflict === undefined) {
+          nextState.advisory_conflict = resp.advisory_conflict;
+        }
+        mergePayload(nextState);
+      } else if (resp?.advisory_conflict !== undefined) {
+        state.data.advisory_conflict = resp.advisory_conflict || null;
+      }
+      const isErr = !httpRes.ok || Boolean(resp?.isError) || resp?.ok === false;
+      if (isErr) {
+        const errTxt =
+          resp?.error ||
+          resp?.detail ||
+          resp?.message ||
+          resp?.content?.[0]?.text ||
+          `HTTP ${httpRes.status}`;
+        state.statusMsg = `Error: ${errTxt}`;
+      } else {
+        state.statusMsg = '';
+      }
+      return {
+        isError: isErr,
+        structuredContent: {
+          ...(nextState || {}),
+          ...(typeof resp === 'object' && resp ? resp : {}),
+        },
+        state: nextState,
+      };
+    }
+
     const res: any = await app.callServerTool({ name, arguments: args });
     if (res?.structuredContent) {
       mergePayload(res.structuredContent);
@@ -662,6 +913,82 @@ function renderKpis(): string {
   `;
 }
 
+function renderWorkspaceBar(): string {
+  const ws = getEffectiveWorkspace();
+  const wf = state.workspaceForm;
+  const modeBadge =
+    ws.workspace_mode === 'private'
+      ? `<span class="badge ws-badge-private">🔒 Private 私有空间 (${esc(ws.workspace_id)})</span>`
+      : `<span class="badge ws-badge-public">🌐 Public 共享空间</span>`;
+
+  return `
+    <div class="workspace-bar">
+      <div class="workspace-status">
+        ${modeBadge}
+        <span class="badge info">Agent: ${esc(ws.agent_id)}</span>
+        <button class="btn-sm ${wf.workspace_mode === 'public' ? 'primary' : ''}" data-action="switch-ws-mode" data-mode="public" ${state.loading ? 'disabled' : ''}>Public</button>
+        <button class="btn-sm ${wf.workspace_mode === 'private' ? 'primary' : ''}" data-action="switch-ws-mode" data-mode="private" ${state.loading ? 'disabled' : ''}>Private</button>
+      </div>
+      <div class="workspace-controls">
+        <span class="ws-field-inline">
+          <span>Agent:</span>
+          <input id="ws-agent-id" class="ws-input" data-ws-field="agent_id" placeholder="agent_id" value="${esc(wf.agent_id)}" />
+        </span>
+        <span class="ws-field-inline">
+          <span>空间 ID:</span>
+          <input id="ws-workspace-id" class="ws-input" data-ws-field="workspace_id" placeholder="workspace_id" value="${esc(wf.workspace_id)}" />
+        </span>
+        <label class="checkbox-label ws-toggle">
+          <input id="ws-include-public" data-ws-field="include_public" type="checkbox" ${wf.include_public ? 'checked' : ''} />
+          <span>包含公共池</span>
+        </label>
+        <label class="checkbox-label ws-toggle">
+          <input id="ws-include-foreign" data-ws-field="include_foreign" type="checkbox" ${wf.include_foreign ? 'checked' : ''} />
+          <span>显示全部 Agent</span>
+        </label>
+        <button class="btn-sm ${state.workspaceFormDirty ? 'primary' : ''}" data-action="apply-workspace" ${state.loading ? 'disabled' : ''}>应用空间</button>
+        <button class="btn-sm ${state.tab === 'mcp' ? 'primary' : ''}" data-action="goto-mcp">🔌 跨工具接入 (MCP Config)</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderHttpAuthBar(): string {
+  if (state.transport !== 'http' || !state.needsHttpToken) return '';
+  return `
+    <div class="auth-bar">
+      <span>🔑 本机 Octopus Web 控制台需要配对令牌 (Pairing Token)：</span>
+      <input id="inp-http-token" type="password" placeholder="粘贴 ~/.gemini/octopus_data/bridge_token" value="${esc(state.httpTokenDraft)}" />
+      <button class="primary btn-sm" data-action="submit-http-token" ${state.loading ? 'disabled' : ''}>验证连接</button>
+    </div>
+  `;
+}
+
+function renderAdvisoryBanner(): string {
+  const ac = state.data.advisory_conflict;
+  if (!ac || typeof ac !== 'object') return '';
+  const msg =
+    ac.message ||
+    `目标算力资源当前由其他 Agent (${ac.owner_agent || 'foreign-agent'}) 占用，建议先确认对方无活跃任务后再接管。`;
+  return `
+    <div class="advisory-banner" role="alert">
+      <div class="advisory-content">
+        <div class="advisory-title">
+          <span>⚠️ 跨 Agent 协作占用提醒</span>
+          ${ac.owner_agent ? `<span class="badge warn">占用方 Agent: ${esc(ac.owner_agent)}</span>` : ''}
+          ${ac.node_id ? `<code>node: ${esc(ac.node_id)}</code>` : ''}
+          ${ac.job_id ? `<code>job: ${esc(ac.job_id)}</code>` : ''}
+        </div>
+        <div class="advisory-msg">${esc(msg)}</div>
+      </div>
+      <div class="advisory-actions">
+        <button data-action="cancel-advisory" ${state.loading ? 'disabled' : ''}>取消 (尊重对方占用)</button>
+        <button class="warn-solid" data-action="force-advisory" ${state.loading ? 'disabled' : ''}>强制接管执行 (force=True)</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderAlerts(): string {
   const providerAlerts = state.data.cost?.provider_budget_alerts || [];
   const budgetAlerts = state.data.cost?.budget_alerts || [];
@@ -717,7 +1044,26 @@ function renderDynamicAddNodeForm(): string {
     )
     .join('');
 
+  const visibilityAndPasswordHtml = `
+    <div>
+      <label>工作空间可见性 (Visibility)</label>
+      <select id="inp-visibility" data-node-field="visibility">
+        <option value="public" ${nf.visibility !== 'private' ? 'selected' : ''}>🌐 public (共享空间 · 多工具协同可见)</option>
+        <option value="private" ${nf.visibility === 'private' ? 'selected' : ''}>🔒 private (私有空间 · 仅当前空间可见)</option>
+      </select>
+    </div>
+    ${
+      state.transport === 'http'
+        ? `<div>
+            <label>SSH 登录密码 (直写 0600 ~/.env，免终端 · 可选)</label>
+            <input id="inp-password" data-node-field="password" type="password" autocomplete="new-password" placeholder="仅写入本机 ~/.env (0600)，不存明文 JSON" value="${esc(nf.password)}" />
+          </div>`
+        : ''
+    }
+  `;
+
   const costFieldsHtml = `
+    ${visibilityAndPasswordHtml}
     <div>
       <label>单价 (每小时)</label>
       <input id="inp-rate" data-node-field="hourly_rate" type="number" step="0.01" value="${esc(nf.hourly_rate)}" />
@@ -836,6 +1182,7 @@ function renderDynamicAddNodeForm(): string {
         <label>共享工作目录 (Workdir)</label>
         <input id="inp-workdir" data-node-field="workdir" placeholder="~/workspace" value="${esc(nf.workdir)}" />
       </div>
+      ${visibilityAndPasswordHtml}
     `;
   } else {
     // direct_ssh
@@ -976,12 +1323,25 @@ function renderNodeCard(n: any, activeNodeIds: Set<string>): string {
       ? ` · 预算上限: <code>${sym}${Number(n.cost_policy.budget_limit).toFixed(2)}</code>`
       : '';
 
+  const visLabel = n.visibility === 'private' ? '🔒 private' : '🌐 public';
+  const visClass = n.visibility === 'private' ? 'warn' : 'ok';
+  const ownerBadge = n.owner_agent
+    ? `<span class="badge owner-badge">Agent: ${esc(n.owner_agent)}</span>`
+    : '';
+  const wsBadge =
+    n.visibility === 'private' && n.workspace_id
+      ? `<span class="badge">空间: ${esc(n.workspace_id)}</span>`
+      : '';
+
   return `
     <div class="card">
       <div class="card-header">
         <div class="card-title">
           <span>${esc(n.node_id)}</span>
           <span class="badge info">${esc(n.provider || 'custom')}</span>
+          <span class="badge ${visClass}">${visLabel}</span>
+          ${wsBadge}
+          ${ownerBadge}
           ${n.role === 'slurm_login' ? '<span class="badge">Slurm</span>' : ''}
           ${n.lifecycle?.auto_shutdown_on_idle ? '<span class="badge">空闲自关机</span>' : ''}
           ${reachBadge}
@@ -993,6 +1353,7 @@ function renderNodeCard(n: any, activeNodeIds: Set<string>): string {
           ${canContext ? `<button data-action="attach-node" data-node="${esc(n.node_id)}">附加到对话</button>` : ''}
           ${canMessage ? `<button data-action="ask-run" data-node="${esc(n.node_id)}">调度任务</button>` : ''}
           <button class="danger" data-action="shutdown-node" data-node="${esc(n.node_id)}">关机释放</button>
+          <button class="danger" data-action="remove-node" data-node="${esc(n.node_id)}">删除节点</button>
         </div>
       </div>
       <div style="color:var(--text-secondary);font-size:11.5px;">
@@ -1424,10 +1785,15 @@ function renderJobsTab(): string {
     .map((j: any) => {
       const stClass = j.status === 'succeeded' ? 'ok' : j.status === 'running' ? 'info' : j.status === 'failed' ? 'err' : 'warn';
       const gpus = Array.isArray(j.gpu_indices) && j.gpu_indices.length ? `GPU [${j.gpu_indices.join(',')}]` : 'All/CPU';
+      const jobNode = state.data.nodes.find((n: any) => n.node_id === j.node_id);
+      const rawVis = j.visibility || jobNode?.visibility || 'public';
+      const visBadge = `<span class="badge ${rawVis === 'private' ? 'warn' : 'ok'}">${rawVis === 'private' ? '🔒 private' : '🌐 public'}</span>`;
+      const ownerAgent = j.owner_agent || jobNode?.owner_agent || '';
+      const ownerBadge = ownerAgent ? ` <span class="badge owner-badge">Agent: ${esc(ownerAgent)}</span>` : '';
       return `
         <tr>
           <td><code>${esc(j.job_id)}</code><br/><span style="color:var(--text-secondary);font-size:11px;">${esc(j.name)}</span></td>
-          <td>${esc(j.node_id)}<br/><span class="badge">${esc(j.backend)} · ${esc(gpus)}</span></td>
+          <td>${esc(j.node_id)} ${visBadge}${ownerBadge}<br/><span class="badge">${esc(j.backend)} · ${esc(gpus)}</span></td>
           <td>${esc(j.project)}${j.experiment ? ` / ${esc(j.experiment)}` : ''}</td>
           <td><span class="badge ${stClass}">${esc(j.status)}${j.exit_code !== null && j.exit_code !== undefined ? ` (${j.exit_code})` : ''}</span></td>
           <td>
@@ -1774,6 +2140,210 @@ function renderStorageTab(): string {
   `;
 }
 
+interface McpConfigItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  snippet: string;
+}
+
+function buildFallbackMcpConfigs(): McpConfigItem[] {
+  const ws = getEffectiveWorkspace();
+  const wsMode = ws.workspace_mode;
+  const wsId = ws.workspace_id || 'default';
+  const bridgeUrl = state.data.bridge?.url || `http://127.0.0.1:${state.data.bridge?.port || 27182}`;
+
+  const makeJsonSnippet = (agentId: string) =>
+    JSON.stringify(
+      {
+        mcpServers: {
+          octopus: {
+            command: 'octopus-mcp',
+            args: [],
+            env: {
+              OCTOPUS_AGENT_ID: agentId,
+              OCTOPUS_WORKSPACE_MODE: wsMode,
+              ...(wsMode === 'private' ? { OCTOPUS_WORKSPACE_ID: wsId } : {}),
+            },
+          },
+        },
+      },
+      null,
+      2
+    );
+
+  const codexEnvExtra = wsMode === 'private' ? `, OCTOPUS_WORKSPACE_ID = "${wsId}"` : '';
+
+  return [
+    {
+      id: 'openai_codex',
+      title: 'OpenAI Codex / GPT',
+      subtitle: '~/.codex/config.toml 或 codex mcp add CLI',
+      snippet: `# 方式 A: Codex CLI 一键接入\ncodex mcp add octopus --env OCTOPUS_AGENT_ID=codex --env OCTOPUS_WORKSPACE_MODE=${wsMode} -- octopus-mcp\n\n# 方式 B: ~/.codex/config.toml\n[mcp_servers.octopus]\ncommand = "octopus-mcp"\nargs = []\nenv = { OCTOPUS_AGENT_ID = "codex", OCTOPUS_WORKSPACE_MODE = "${wsMode}"${codexEnvExtra} }`,
+    },
+    {
+      id: 'claude_code',
+      title: 'Claude Code',
+      subtitle: 'claude mcp add CLI 或项目级 .mcp.json',
+      snippet: `# 方式 A: Claude Code CLI 一键注册\nclaude mcp add octopus -e OCTOPUS_AGENT_ID=claude-code -e OCTOPUS_WORKSPACE_MODE=${wsMode} -- octopus-mcp\n\n# 方式 B: .mcp.json\n${makeJsonSnippet('claude-code')}`,
+    },
+    {
+      id: 'cursor',
+      title: 'Cursor',
+      subtitle: '~/.cursor/mcp.json 或 .cursor/mcp.json',
+      snippet: makeJsonSnippet('cursor'),
+    },
+    {
+      id: 'antigravity',
+      title: 'Antigravity',
+      subtitle: 'mcp_config.json (原生支持侧边栏 MCP App 可视化面板)',
+      snippet: makeJsonSnippet('antigravity'),
+    },
+    {
+      id: 'standalone_cli',
+      title: 'Standalone Web CLI (独立浏览器控制台)',
+      subtitle: '零 AI 客户端依赖 · 任意浏览器直连本机 127.0.0.1 管理算力与账单',
+      snippet: `# 启动独立本地 Web 控制台 (自动打开默认浏览器并绑定安全回环令牌)\noctopus web --port ${state.data.bridge?.port || 27182}\n\n# 或直接访问当前本地桥接 Web 地址:\n${bridgeUrl}/`,
+    },
+  ];
+}
+
+function getNormalizedMcpConfigs(): McpConfigItem[] {
+  const raw = state.data.mcp_configs;
+  const fallbacks = buildFallbackMcpConfigs();
+  if (!raw) return fallbacks;
+
+  if (Array.isArray(raw) && raw.length > 0) {
+    return raw.map((entry: any, idx: number) => {
+      const snippet =
+        typeof entry === 'string'
+          ? entry
+          : typeof (entry?.snippet ?? entry?.config ?? entry?.code ?? entry?.command ?? entry?.content) === 'string'
+          ? String(entry.snippet ?? entry.config ?? entry.code ?? entry.command ?? entry.content)
+          : JSON.stringify(entry?.config ?? entry?.snippet ?? entry, null, 2);
+      return {
+        id: String(entry?.id || entry?.key || `mcp-${idx}`),
+        title: String(entry?.title || entry?.name || entry?.label || `MCP Client #${idx + 1}`),
+        subtitle: String(entry?.subtitle || entry?.path || entry?.filename || entry?.description || ''),
+        snippet,
+      };
+    });
+  }
+
+  if (typeof raw === 'object') {
+    const keyMeta: Record<string, { title: string; subtitle: string }> = {
+      codex: { title: 'OpenAI Codex / GPT', subtitle: '~/.codex/config.toml 或 codex mcp add' },
+      openai_codex: { title: 'OpenAI Codex / GPT', subtitle: '~/.codex/config.toml 或 codex mcp add' },
+      openai: { title: 'OpenAI Codex / GPT', subtitle: '~/.codex/config.toml 或 codex mcp add' },
+      claude: { title: 'Claude Code', subtitle: 'claude mcp add 或 .mcp.json' },
+      claude_code: { title: 'Claude Code', subtitle: 'claude mcp add 或 .mcp.json' },
+      cursor: { title: 'Cursor', subtitle: '~/.cursor/mcp.json' },
+      antigravity: { title: 'Antigravity', subtitle: 'mcp_config.json' },
+      standalone: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+      standalone_web: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+      standalone_cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+      web_cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+      cli: { title: 'Standalone Web CLI', subtitle: '本地独立 Web 控制台 CLI' },
+    };
+    const entries = Object.entries(raw);
+    if (entries.length > 0) {
+      return entries.map(([k, val]: [string, any]) => {
+        const meta = keyMeta[k.toLowerCase()] || { title: k, subtitle: '' };
+        let snippet = '';
+        let title = meta.title;
+        let subtitle = meta.subtitle;
+        if (typeof val === 'string') {
+          snippet = val;
+        } else if (val && typeof val === 'object') {
+          if (val.title || val.label || val.name) title = String(val.title || val.label || val.name);
+          if (val.subtitle || val.path || val.description) {
+            subtitle = String(val.subtitle || val.path || val.description);
+          }
+          const inner = val.snippet ?? val.config ?? val.code ?? val.command ?? val.content;
+          if (typeof inner === 'string') {
+            snippet = inner;
+          } else if (inner !== undefined) {
+            snippet = JSON.stringify(inner, null, 2);
+          } else {
+            snippet = JSON.stringify(val, null, 2);
+          }
+        } else {
+          snippet = String(val ?? '');
+        }
+        return { id: k, title, subtitle, snippet };
+      });
+    }
+  }
+
+  return fallbacks;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand in sandboxed iframes
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function renderMcpTab(): string {
+  const ws = getEffectiveWorkspace();
+  const items = getNormalizedMcpConfigs();
+  const cards = items
+    .map((item) => {
+      const copied = state.copiedMcpId === item.id;
+      return `
+        <div class="card mcp-card">
+          <div>
+            <div class="card-header">
+              <div class="card-title">
+                <span>${esc(item.title)}</span>
+              </div>
+              <button class="${copied ? 'primary' : ''} btn-sm" data-action="copy-mcp-config" data-mcp-id="${esc(item.id)}">
+                ${copied ? '✅ 已复制' : '📋 一键复制'}
+              </button>
+            </div>
+            ${item.subtitle ? `<div style="font-size:11.5px;color:var(--text-secondary);">${esc(item.subtitle)}</div>` : ''}
+            <pre class="log-box mcp-code">${esc(item.snippet)}</pre>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">
+          <span>🔌 跨 AI 工具中立接入配置生成器 (Host-Neutral MCP & Web Console)</span>
+          <span class="badge info">当前空间: ${ws.workspace_mode === 'private' ? `private (${esc(ws.workspace_id)})` : 'public'}</span>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);">
+        Octopus 采用平台中立架构：可同时接入 <strong>OpenAI Codex / GPT</strong>、<strong>Claude Code</strong>、<strong>Cursor</strong>、<strong>Antigravity</strong> 或作为<strong>独立浏览器 Web 控制台</strong>运行。多个工具共享同一本机算力注册表与实时防空转账本，并通过上方 <code>Public 共享空间</code> / <code>Private 私有空间</code> 与跨 Agent 礼貌接管护栏协同工作。
+      </div>
+    </div>
+    <div class="mcp-grid">${cards}</div>
+  `;
+}
+
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -1787,21 +2357,37 @@ function render() {
       ? renderJobsTab()
       : state.tab === 'cost'
       ? renderCostTab()
+      : state.tab === 'mcp'
+      ? renderMcpTab()
       : renderStorageTab();
+
+  const transportBadge =
+    state.transport === 'http'
+      ? `<span class="badge ok">🌐 Standalone Web</span>`
+      : '';
+  const themeBtn =
+    state.transport === 'http'
+      ? `<button class="btn-sm" data-action="toggle-theme" title="切换深色/浅色外观">${state.standaloneTheme === 'dark' ? '☀️ 浅色' : '🌙 深色'}</button>`
+      : '';
 
   root.innerHTML = `
     <div class="topbar">
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Octopus Cloud Compute</span>
+        ${transportBadge}
         ${state.statusMsg ? `<span class="badge ${state.statusMsg.startsWith('Error:') ? 'err' : 'info'}">${esc(state.statusMsg)}</span>` : ''}
       </div>
       <div class="actions">
+        ${themeBtn}
         <button class="primary" data-action="probe-fleet" ${state.loading ? 'disabled' : ''}>探测全集群 GPU</button>
         <button data-action="refresh-all" ${state.loading ? 'disabled' : ''}>刷新面板</button>
         ${canContext ? `<button data-action="attach-fleet">附加算力摘要到对话</button>` : ''}
       </div>
     </div>
+    ${renderHttpAuthBar()}
+    ${renderWorkspaceBar()}
+    ${renderAdvisoryBanner()}
     ${renderKpis()}
     ${renderAlerts()}
     <div class="tabs">
@@ -1810,12 +2396,54 @@ function render() {
       <button class="tab ${state.tab === 'jobs' ? 'active' : ''}" data-tab="jobs">后台作业 (${state.data.jobs.length})</button>
       <button class="tab ${state.tab === 'cost' ? 'active' : ''}" data-tab="cost">成本核算</button>
       <button class="tab ${state.tab === 'storage' ? 'active' : ''}" data-tab="storage">Slurm / 网盘 / 隧道</button>
+      <button class="tab ${state.tab === 'mcp' ? 'active' : ''}" data-tab="mcp">🔌 跨工具接入 (MCP Config)</button>
     </div>
     <div>${tabBody}</div>
   `;
 }
 
+async function submitWorkspaceUpdate(overrides: Partial<WorkspaceState> = {}) {
+  const wf: WorkspaceState = {
+    ...state.workspaceForm,
+    ...overrides,
+  };
+  const nextAgent = wf.agent_id.trim() || 'default';
+  const nextWsId = wf.workspace_id.trim() || 'default';
+  const nextMode: 'public' | 'private' = wf.workspace_mode === 'private' ? 'private' : 'public';
+  state.workspaceForm = {
+    agent_id: nextAgent,
+    workspace_mode: nextMode,
+    workspace_id: nextWsId,
+    include_public: Boolean(wf.include_public),
+    include_foreign: Boolean(wf.include_foreign),
+  };
+  state.workspaceFormDirty = false;
+  await callTool('octopus_app_set_workspace', {
+    agent_id: state.workspaceForm.agent_id,
+    workspace_mode: state.workspaceForm.workspace_mode,
+    workspace_id: state.workspaceForm.workspace_id,
+    include_public: state.workspaceForm.include_public,
+    include_foreign: state.workspaceForm.include_foreign,
+  });
+}
+
 function syncFieldChange(el: HTMLElement) {
+  if (el.id === 'inp-http-token') {
+    state.httpTokenDraft = (el as HTMLInputElement).value;
+    return;
+  }
+
+  const wsField = el.getAttribute('data-ws-field') as keyof WorkspaceState | null;
+  if (wsField) {
+    state.workspaceFormDirty = true;
+    if ((el as HTMLInputElement).type === 'checkbox') {
+      (state.workspaceForm as any)[wsField] = (el as HTMLInputElement).checked;
+    } else {
+      (state.workspaceForm as any)[wsField] = (el as HTMLInputElement | HTMLSelectElement).value;
+    }
+    return;
+  }
+
   const nodeField = el.getAttribute('data-node-field') as keyof NodeFormState | null;
   if (nodeField) {
     state.nodeFormDirty = true;
@@ -1854,9 +2482,36 @@ document.addEventListener('input', (ev) => {
   syncFieldChange(el);
 });
 
-document.addEventListener('change', (ev) => {
+document.addEventListener('keydown', async (ev) => {
+  const el = ev.target as HTMLElement;
+  if (!el || ev.key !== 'Enter') return;
+  if (el.hasAttribute('data-ws-field')) {
+    ev.preventDefault();
+    syncFieldChange(el);
+    await submitWorkspaceUpdate();
+  } else if (el.id === 'inp-http-token') {
+    ev.preventDefault();
+    if (state.httpTokenDraft.trim()) {
+      standaloneAuthToken = state.httpTokenDraft.trim();
+      state.httpTokenDraft = '';
+      await bootstrapStandaloneDashboard();
+    }
+  }
+});
+
+document.addEventListener('change', async (ev) => {
   const el = ev.target as HTMLElement;
   if (!el) return;
+
+  if (el.hasAttribute('data-ws-field')) {
+    syncFieldChange(el);
+    if ((el as HTMLInputElement).type === 'checkbox') {
+      await submitWorkspaceUpdate();
+    } else {
+      render();
+    }
+    return;
+  }
 
   if (el.id === 'inp-provider') {
     const newProv = (el as HTMLSelectElement).value;
@@ -1911,6 +2566,59 @@ document.addEventListener('click', async (ev) => {
 
   const action = target.getAttribute('data-action');
   if (!action) return;
+
+  if (action === 'toggle-theme') {
+    toggleStandaloneTheme();
+    return;
+  } else if (action === 'submit-http-token') {
+    const tok = state.httpTokenDraft.trim();
+    if (tok) {
+      standaloneAuthToken = tok;
+      state.httpTokenDraft = '';
+      await bootstrapStandaloneDashboard();
+    }
+    return;
+  } else if (action === 'switch-ws-mode') {
+    const nextMode = target.getAttribute('data-mode') === 'private' ? 'private' : 'public';
+    await submitWorkspaceUpdate({ workspace_mode: nextMode });
+    return;
+  } else if (action === 'apply-workspace') {
+    await submitWorkspaceUpdate();
+    return;
+  } else if (action === 'goto-mcp') {
+    state.tab = 'mcp';
+    render();
+    return;
+  } else if (action === 'copy-mcp-config') {
+    const mcpId = target.getAttribute('data-mcp-id') || '';
+    const found = getNormalizedMcpConfigs().find((item) => item.id === mcpId);
+    if (found) {
+      const ok = await copyTextToClipboard(found.snippet);
+      if (ok) {
+        state.copiedMcpId = mcpId;
+        state.statusMsg = `已复制 ${found.title} 接入配置`;
+        render();
+      }
+    }
+    return;
+  } else if (action === 'cancel-advisory') {
+    state.data.advisory_conflict = null;
+    state.statusMsg = '已取消操作（尊重对方 Agent 占用）';
+    render();
+    return;
+  } else if (action === 'force-advisory') {
+    const conflict = state.data.advisory_conflict;
+    state.data.advisory_conflict = null;
+    if (conflict?.retry_tool) {
+      await callTool(conflict.retry_tool, {
+        ...(conflict.retry_args || {}),
+        force: true,
+      });
+    } else {
+      render();
+    }
+    return;
+  }
 
   if (action === 'toggle-add-node') {
     state.showAddNode = !state.showAddNode;
@@ -2091,12 +2799,19 @@ document.addEventListener('click', async (ev) => {
       currency: nf.currency || 'CNY',
       billing_mode: nf.billing_mode || 'per_gpu',
       auto_shutdown_on_idle: Boolean(nf.auto_shutdown_on_idle),
+      visibility: nf.visibility === 'private' ? 'private' : 'public',
     };
     if (nf.node_id.trim()) addArgs.node_id = nf.node_id.trim();
     if (nf.identity_file.trim()) addArgs.identity_file = nf.identity_file.trim();
     if (nf.password_env_var.trim()) addArgs.password_env_var = nf.password_env_var.trim();
+    if (state.transport === 'http' && nf.password) {
+      addArgs.password = nf.password;
+    }
     if (nf.proxy_jump.trim()) addArgs.proxy_jump = nf.proxy_jump.trim();
     if (budgetLimit !== undefined) addArgs.budget_limit = budgetLimit;
+
+    // Immediately scrub write-only password from memory state
+    state.nodeForm.password = '';
 
     const res = await callTool('octopus_app_add_node', addArgs);
     if (res && !res.isError) {
@@ -2113,6 +2828,9 @@ document.addEventListener('click', async (ev) => {
   } else if (action === 'shutdown-node') {
     const nodeId = target.getAttribute('data-node') || '';
     await callTool('octopus_app_shutdown_node', { node_id: nodeId });
+  } else if (action === 'remove-node') {
+    const nodeId = target.getAttribute('data-node') || '';
+    await callTool('octopus_app_remove_node', { node_id: nodeId, force: false });
   } else if (action === 'attach-node' && canContext) {
     const nodeId = target.getAttribute('data-node') || '';
     const node = state.data.nodes.find((n: any) => n.node_id === nodeId);
@@ -2224,9 +2942,37 @@ app.onhostcontextchanged = (ctx: any) => {
 };
 
 async function boot() {
+  if (state.transport === 'http') {
+    initStandaloneTheme();
+    render();
+    await bootstrapStandaloneDashboard();
+    return;
+  }
+
   render();
+  const isHttpOrigin =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+
   try {
-    await app.connect();
+    if (isHttpOrigin) {
+      // When loaded inside an iframe over http(s) (e.g., IDE Simple Browser vs MCP App host),
+      // race MCP postMessage handshake against a short fallback to Standalone HTTP mode.
+      const connected = await Promise.race([
+        app.connect().then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 800)),
+      ]);
+      if (!connected) {
+        state.transport = 'http';
+        initStandaloneTheme();
+        render();
+        await bootstrapStandaloneDashboard();
+        return;
+      }
+    } else {
+      await app.connect();
+    }
+
     const caps: any = app.getHostCapabilities() || {};
     canMessage = Boolean(caps.message);
     canContext = Boolean(caps.updateModelContext);
@@ -2244,6 +2990,13 @@ async function boot() {
       await callTool('octopus_app_refresh', { probe: false });
     }
   } catch {
+    if (isHttpOrigin) {
+      state.transport = 'http';
+      initStandaloneTheme();
+      render();
+      await bootstrapStandaloneDashboard();
+      return;
+    }
     render();
   }
 }

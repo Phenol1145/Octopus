@@ -531,3 +531,34 @@ test("normalizeBridgeStatus extracts providers array alongside nodes, activeNode
   assert.equal(paiEnrollPayload.role, "worker");
 });
 
+test("buildEnrollPayload defaults visibility to 'public' and omits empty workspace_id", () => {
+  const payload = buildEnrollPayload({
+    ssh_command: "ssh -p 38122 root@connect.westb.seetacloud.com",
+    workspace_id: "   ",
+  });
+
+  assert.equal(payload.visibility, "public");
+  assert.equal("workspace_id" in payload, false);
+});
+
+test("buildEnrollPayload normalizes 'private' visibility and trims workspace_id", () => {
+  const privatePayload = buildEnrollPayload({
+    ssh_command: "ssh root@194.26.196.12 -p 22104 -i ~/.ssh/id_ed25519",
+    provider: "runpod",
+    visibility: " PRIVATE ",
+    workspace_id: "  exp-v1-isolated  ",
+  });
+
+  assert.equal(privatePayload.visibility, "private");
+  assert.equal(privatePayload.workspace_id, "exp-v1-isolated");
+
+  const fallbackPublicPayload = buildEnrollPayload({
+    ssh_command: "ssh -p 41022 root@ssh5.vast.ai",
+    visibility: "unknown-mode",
+    workspace_id: "shared-team-pool",
+  });
+
+  assert.equal(fallbackPublicPayload.visibility, "public");
+  assert.equal(fallbackPublicPayload.workspace_id, "shared-team-pool");
+});
+

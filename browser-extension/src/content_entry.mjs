@@ -807,6 +807,20 @@ import {
             </div>
           </div>
 
+          <div class="oct-grid-2">
+            <div class="oct-field">
+              <label for="oct-visibility">工作空间可见性 (Visibility)</label>
+              <select id="oct-visibility">
+                <option value="public">🌐 Public (共享)</option>
+                <option value="private">🔒 Private (私有)</option>
+              </select>
+            </div>
+            <div class="oct-field">
+              <label for="oct-workspace-id">空间 ID (workspace_id, 可选)</label>
+              <input type="text" id="oct-workspace-id" class="oct-mono" placeholder="留空跟随当前空间" />
+            </div>
+          </div>
+
           <div class="oct-field">
             <label for="oct-ssh-cmd">SSH 登录指令</label>
             <input type="text" id="oct-ssh-cmd" class="oct-mono" placeholder="ssh -p 38122 root@connect.westb.seetacloud.com" />
@@ -1243,6 +1257,8 @@ import {
           gpu_count: shadowRoot.getElementById("oct-gpu-count").value,
           auto_shutdown_on_idle: shadowRoot.getElementById("oct-auto-shutdown").checked,
           start_billing: startBilling,
+          visibility: shadowRoot.getElementById("oct-visibility").value,
+          workspace_id: shadowRoot.getElementById("oct-workspace-id").value,
           provider: selectedProvider,
           role: selectedProfile?.default_role,
         },
@@ -1270,9 +1286,10 @@ import {
       shadowRoot.getElementById("oct-node-id").value = payload.node_id;
       const pwdNote = hadPassword ? "密码已安全存入本机 ~/.env" : "密钥认证已绑定";
       const billNote = startBilling ? "计费已开启" : "计费待命";
+      const visNote = payload.visibility === "private" ? "🔒 Private" : "🌐 Public";
       showStatusBanner(
         "ok",
-        `✅ 已同步至 Antigravity Octopus！${pwdNote}，${billNote} (${payload.node_id})`
+        `✅ 已同步至 Octopus (${visNote})！${pwdNote}，${billNote} (${payload.node_id})`
       );
       await refreshBridgeStatus();
     } else {

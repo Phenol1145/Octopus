@@ -448,6 +448,11 @@
         <button type="button" class="btn-secondary" id="save-bridge-btn" style="flex:1;">保存并测试连接</button>
         <button type="button" class="btn-secondary" id="refresh-status-btn" title="刷新节点与计费状态">↻ 刷新</button>
       </div>
+      <div class="btn-row">
+        <a href="http://127.0.0.1:27182/" id="open-web-console-btn" class="btn-secondary" style="flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;border-color:rgba(56,189,248,0.45);color:#7dd3fc;">
+          🌐 打开 Octopus 独立 Web 控制台
+        </a>
+      </div>
     </section>
 
     <!-- 2. Active Tab Scanner & Quick Enroll Form -->
@@ -474,6 +479,20 @@
           <div class="field">
             <label for="f-project">项目标签 (project)</label>
             <input type="text" id="f-project" value="default" />
+          </div>
+        </div>
+
+        <div class="grid-equal">
+          <div class="field">
+            <label for="f-visibility">工作空间可见性 (Visibility)</label>
+            <select id="f-visibility">
+              <option value="public">🌐 Public (共享)</option>
+              <option value="private">🔒 Private (私有)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-workspace-id">空间 ID (可选)</label>
+            <input type="text" id="f-workspace-id" class="mono" placeholder="默认当前空间" />
           </div>
         </div>
 
