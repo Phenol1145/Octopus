@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import tempfile
 import threading
 import time
 from typing import Any
 import uuid
 
+from octopus.filelock import interprocess_lock
 from octopus.models import CommandResult, ComputeNode, RemoteJob
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -175,18 +177,19 @@ def _parse_kv_lines(stdout: str) -> dict[str, str]:
 
 
 class JobManager:
-    """Manages detached remote jobs across SSH nodes with JSON persistence."""
+    """Manages detached remote jobs across SSH nodes with cross-process-safe JSON persistence."""
 
     def __init__(self, data_dir: str | Path) -> None:
-        self.data_dir = Path(data_dir)
+        self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_path = self.data_dir / "jobs.json"
+        self.lock_path = self.data_dir / ".jobs.lock"
         self._lock = threading.RLock()
         self._jobs: dict[str, RemoteJob] = {}
         self._load()
 
     def _load(self) -> None:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             if not self.jobs_path.exists():
                 return
             raw_text = self.jobs_path.read_text(encoding="utf-8").strip()
@@ -200,15 +203,32 @@ class JobManager:
                 self._jobs[job.job_id] = job
 
     def _save(self) -> None:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
+            self.data_dir.mkdir(parents=True, exist_ok=True)
             serialized = json.dumps(
                 {"jobs": [j.to_dict() for j in self._jobs.values()]},
                 indent=2,
                 ensure_ascii=False,
             )
-            tmp_path = self.jobs_path.with_suffix(".json.tmp")
-            tmp_path.write_text(serialized, encoding="utf-8")
-            os.replace(tmp_path, self.jobs_path)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    dir=str(self.data_dir),
+                    prefix=".jobs.",
+                    suffix=".tmp",
+                    encoding="utf-8",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    tmp_file.write(serialized + "\n")
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                os.replace(tmp_path, self.jobs_path)
+            except Exception:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
     async def launch_job(
         self,
@@ -268,7 +288,7 @@ class JobManager:
             finished_at=None,
             auto_shutdown=auto_shutdown,
         )
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load()
             self._jobs[job.job_id] = job
             self._save()
@@ -335,11 +355,14 @@ class JobManager:
         kv = _parse_kv_lines(res.stdout)
 
         if res.exit_code != 0 and "ALIVE" not in kv and "EXIT_CODE" not in kv:
-            with self._lock:
-                if job.status not in {"succeeded", "failed", "stopped"}:
-                    job.status = "unknown"
+            with self._lock, interprocess_lock(self.lock_path):
+                self._load()
+                stored = self._jobs.get(job.job_id, job)
+                if stored.status not in {"succeeded", "failed", "stopped"}:
+                    stored.status = "unknown"
+                    self._jobs[stored.job_id] = stored
                     self._save()
-            return job
+                return stored
 
         raw_ec = kv.get("EXIT_CODE", "")
         raw_fin = kv.get("FINISHED_AT", "")
@@ -356,21 +379,24 @@ class JobManager:
         if raw_ec and (raw_ec.isdigit() or (raw_ec.startswith("-") and raw_ec[1:].isdigit())):
             parsed_ec = int(raw_ec)
 
-        with self._lock:
-            if job.status == "stopped":
-                if job.finished_at is None:
-                    job.finished_at = parsed_fin or time.time()
+        with self._lock, interprocess_lock(self.lock_path):
+            self._load()
+            stored = self._jobs.get(job.job_id, job)
+            if stored.status == "stopped":
+                if stored.finished_at is None:
+                    stored.finished_at = parsed_fin or time.time()
             elif parsed_ec is not None:
-                job.exit_code = parsed_ec
-                job.status = "succeeded" if parsed_ec == 0 else "failed"
-                job.finished_at = parsed_fin or job.finished_at or time.time()
+                stored.exit_code = parsed_ec
+                stored.status = "succeeded" if parsed_ec == 0 else "failed"
+                stored.finished_at = parsed_fin or stored.finished_at or time.time()
             elif raw_alive == "1":
-                job.status = "running"
+                stored.status = "running"
             else:
-                job.status = "stopped"
-                job.finished_at = parsed_fin or job.finished_at or time.time()
+                stored.status = "stopped"
+                stored.finished_at = parsed_fin or stored.finished_at or time.time()
+            self._jobs[stored.job_id] = stored
             self._save()
-        return job
+            return stored
 
     async def tail_logs(
         self,
@@ -421,18 +447,21 @@ class JobManager:
         )
         await _invoke_runner(runner, node, stop_cmd)
 
-        with self._lock:
-            job.status = "stopped"
-            job.finished_at = time.time()
+        with self._lock, interprocess_lock(self.lock_path):
+            self._load()
+            stored = self._jobs.get(job.job_id, job)
+            stored.status = "stopped"
+            stored.finished_at = time.time()
+            self._jobs[stored.job_id] = stored
             self._save()
-        return job
+            return stored
 
     def list_jobs(
         self,
         node_id: str | None = None,
         status: str | None = None,
     ) -> list[RemoteJob]:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load()
             jobs = list(self._jobs.values())
         if node_id is not None:
@@ -442,7 +471,7 @@ class JobManager:
         return jobs
 
     def get_job(self, job_id: str) -> RemoteJob:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load()
             if job_id not in self._jobs:
                 raise KeyError(f"Unknown job_id: {job_id}")

@@ -13,6 +13,7 @@ import textwrap
 import threading
 from typing import Any
 
+from octopus.filelock import interprocess_lock
 from octopus.models import CommandResult, ComputeNode, StorageProfile
 
 _RCLONE_INSTALL_HINT = (
@@ -60,17 +61,22 @@ def _quote_remote_path(path: str) -> str:
 
 
 class StorageRegistry:
-    """Thread-safe JSON persistence store (`storage.json`) for WebDAV and rclone storage profiles."""
+    """Thread-safe and cross-process-safe JSON persistence store (`storage.json`) for storage profiles."""
 
     def __init__(self, data_dir: str | Path) -> None:
         self._data_dir = Path(data_dir).expanduser()
         self._path = self._data_dir / "storage.json"
+        self._lock_path = self._data_dir / ".storage.lock"
         self._lock = threading.RLock()
         self._data_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def storage_path(self) -> Path:
         return self._path
+
+    @property
+    def lock_path(self) -> Path:
+        return self._lock_path
 
     def _load_unlocked(self) -> dict[str, StorageProfile]:
         if not self._path.is_file():
@@ -115,25 +121,25 @@ class StorageRegistry:
             raise ValueError("StorageProfile.profile_id must be non-empty")
         if profile.kind not in ("webdav", "rclone"):
             raise ValueError(f"Unsupported StorageProfile.kind: {profile.kind!r}")
-        with self._lock:
+        with self._lock, interprocess_lock(self._lock_path):
             profiles = self._load_unlocked()
             profiles[profile.profile_id] = profile
             self._save_unlocked(profiles)
         return profile
 
     def get_profile(self, profile_id: str) -> StorageProfile:
-        with self._lock:
+        with self._lock, interprocess_lock(self._lock_path):
             profiles = self._load_unlocked()
             if profile_id not in profiles:
                 raise KeyError(f"Storage profile not found: {profile_id}")
             return profiles[profile_id]
 
     def list_profiles(self) -> list[StorageProfile]:
-        with self._lock:
+        with self._lock, interprocess_lock(self._lock_path):
             return list(self._load_unlocked().values())
 
     def remove_profile(self, profile_id: str) -> bool:
-        with self._lock:
+        with self._lock, interprocess_lock(self._lock_path):
             profiles = self._load_unlocked()
             if profile_id not in profiles:
                 return False

@@ -15,6 +15,7 @@ import time
 from typing import Any
 import uuid
 
+from octopus.filelock import interprocess_lock
 from octopus.models import BillingSession, ComputeNode, ProviderProfile
 
 
@@ -300,15 +301,17 @@ def _accumulate_bucket(bucket: dict[str, float], cost_row: dict[str, Any], is_op
 
 
 class CostLedger:
-    """Thread-safe, atomically persisted billing session ledger (`cost_ledger.json`)."""
+    """Thread-safe and cross-process-safe atomically persisted billing session ledger (`cost_ledger.json`)."""
 
     def __init__(self, data_dir: str | Path) -> None:
-        self.data_dir = Path(data_dir)
+        self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.ledger_path = self.data_dir / "cost_ledger.json"
+        self.lock_path = self.data_dir / ".cost_ledger.lock"
         self._lock = threading.RLock()
         self._sessions: list[BillingSession] = []
-        self._load_locked()
+        with self._lock, interprocess_lock(self.lock_path):
+            self._load_locked()
 
     def _load_locked(self) -> None:
         if not self.ledger_path.exists():
@@ -375,7 +378,7 @@ class CostLedger:
         notes: str = "",
     ) -> BillingSession:
         """Open and persist a new active compute billing session using `node.cost_policy`."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             policy = node.cost_policy
             effective_gpus = policy.gpu_count_override or gpu_count
@@ -408,7 +411,7 @@ class CostLedger:
         elapsed_seconds: float,
     ) -> list[BillingSession]:
         """Accumulate idle GPU duration on active sessions for `node_id` (clamped to session runtime)."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             matching = [s for s in self._sessions if s.node_id == node_id and s.state == "active"]
             if is_idle and elapsed_seconds > 0 and matching:
@@ -425,7 +428,7 @@ class CostLedger:
         at_ts: float | None = None,
     ) -> BillingSession:
         """Close an active compute session and optionally open a linked `stopped_storage` session."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             target = next((s for s in self._sessions if s.session_id == session_id), None)
             if target is None:
@@ -477,7 +480,7 @@ class CostLedger:
         ended_at: float | None = None,
     ) -> list[BillingSession]:
         """Close matching open (`active` or `stopped_storage`) billing sessions."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             ts = float(ended_at if ended_at is not None else time.time())
             closed: list[BillingSession] = []
@@ -536,7 +539,7 @@ class CostLedger:
 
     def list_sessions(self, active_only: bool = False) -> list[BillingSession]:
         """List all sessions or only currently open (`active` / `stopped_storage`) sessions."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             if active_only:
                 return [
@@ -555,7 +558,7 @@ class CostLedger:
         providers: list[ProviderProfile] | None = None,
     ) -> dict[str, Any]:
         """Aggregate multi-currency spend by currency, node, provider, and project, and evaluate budget alerts."""
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             self._load_locked()
             ref_now = float(now_ts if now_ts is not None else time.time())
 

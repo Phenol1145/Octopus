@@ -314,8 +314,8 @@ class TestNodeRegistry:
         reg.upsert_node(n1)
         reg.upsert_node(n2)
         assert (tmp_path / "nodes.json").exists()
-        # No temporary files left behind
-        assert [p.name for p in tmp_path.iterdir()] == ["nodes.json"]
+        # No temporary (.tmp) files left behind; only nodes.json and its flock sentinel .nodes.lock
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".nodes.lock", "nodes.json"]
 
         # Reload in fresh registry instance
         reg2 = NodeRegistry(tmp_path)
