@@ -23,6 +23,7 @@ import errno
 import hmac
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 import inspect
 import json
 import os
@@ -54,6 +55,19 @@ _LOOPBACK_ORIGIN_RE = re.compile(
 )
 _EXTENSION_ORIGIN_RE = re.compile(r"^(?:chrome-extension|moz-extension)://[A-Za-z0-9._-]+/?$", re.IGNORECASE)
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that skips `socket.getfqdn()` reverse-DNS lookup on `127.0.0.1`.
+
+    Avoids 5–30s `mDNSResponder` `.local` stalls on macOS hosts/CI runners during `server_bind()`.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host or "127.0.0.1")
+        self.server_port = int(port)
 
 
 def _slug_env_suffix(node_id: str) -> str:
@@ -1269,11 +1283,11 @@ class BridgeServer:
 
         port_fallback = False
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)
+            httpd = _LoopbackThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE and self.requested_port != 0:
                 try:
-                    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                    httpd = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
                     port_fallback = True
                 except OSError as fallback_exc:
                     if fallback_exc.errno in (errno.EADDRINUSE, errno.EPERM, errno.EACCES):
@@ -1291,8 +1305,15 @@ class BridgeServer:
         self.port_fallback = port_fallback
         self.running_externally = False
         self.running = True
-        self._thread = threading.Thread(target=httpd.serve_forever, name="octopus-bridge", daemon=True)
+        ready_evt = threading.Event()
+
+        def _serve() -> None:
+            ready_evt.set()
+            httpd.serve_forever(poll_interval=0.1)
+
+        self._thread = threading.Thread(target=_serve, name="octopus-bridge", daemon=True)
         self._thread.start()
+        ready_evt.wait(timeout=2.0)
         return True
 
     def stop(self) -> None:

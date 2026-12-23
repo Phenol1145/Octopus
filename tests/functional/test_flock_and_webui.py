@@ -314,7 +314,7 @@ def test_async_action_handler_and_standalone_octopus_web_launcher(tmp_path: Path
         [str(bin_web), "--data-dir", str(data_dir), "--port", "0", "--print-url"],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"bin/octopus-web failed: {proc.stderr}"
