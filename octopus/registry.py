@@ -8,17 +8,19 @@ from pathlib import Path
 import tempfile
 import threading
 
+from octopus.filelock import interprocess_lock
 from octopus.models import ComputeNode
 from octopus.ssh_parser import parse_ssh_config
 
 
 class NodeRegistry:
-    """Persistent thread-safe store backed by `<data_dir>/nodes.json`."""
+    """Persistent thread-safe and cross-process-safe store backed by `<data_dir>/nodes.json`."""
 
     def __init__(self, data_dir: str | Path) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.nodes_path = self.data_dir / "nodes.json"
+        self.lock_path = self.data_dir / ".nodes.lock"
         self._lock = threading.RLock()
 
     def _load_unlocked(self) -> dict[str, ComputeNode]:
@@ -74,7 +76,7 @@ class NodeRegistry:
         role: str | None = None,
         provider: str | None = None,
     ) -> list[ComputeNode]:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             nodes = list(self._load_unlocked().values())
 
         result: list[ComputeNode] = []
@@ -89,21 +91,21 @@ class NodeRegistry:
         return result
 
     def get_node(self, node_id: str) -> ComputeNode:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
             if node_id not in nodes:
                 raise KeyError(f"ComputeNode not found: {node_id}")
             return nodes[node_id]
 
     def upsert_node(self, node: ComputeNode) -> ComputeNode:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
             nodes[node.node_id] = node
             self._save_unlocked(nodes)
             return node
 
     def remove_node(self, node_id: str) -> bool:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
             if node_id not in nodes:
                 return False
@@ -132,7 +134,7 @@ class NodeRegistry:
         if not parsed_nodes:
             return []
 
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
             for node in parsed_nodes:
                 nodes[node.node_id] = node

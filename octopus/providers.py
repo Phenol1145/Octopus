@@ -14,6 +14,7 @@ import tempfile
 import threading
 import urllib.parse
 
+from octopus.filelock import interprocess_lock
 from octopus.models import ComputeNode, ProviderProfile
 from octopus.registry import NodeRegistry
 
@@ -267,12 +268,13 @@ def _host_matches_pattern(host: str, pattern: str) -> bool:
 
 
 class ProviderRegistry:
-    """Thread-safe persistent store for built-in overrides and custom ProviderProfiles (`providers.json`)."""
+    """Thread-safe and cross-process-safe persistent store for ProviderProfiles (`providers.json`)."""
 
     def __init__(self, data_dir: str | Path) -> None:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.providers_path = self.data_dir / "providers.json"
+        self.lock_path = self.data_dir / ".providers.lock"
         self._lock = threading.RLock()
 
     def _load_overrides_unlocked(self) -> dict[str, ProviderProfile]:
@@ -334,7 +336,7 @@ class ProviderRegistry:
         return merged
 
     def list_providers(self, category: str | None = None) -> list[ProviderProfile]:
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             providers = list(self._merged_unlocked().values())
         if category:
             cat_norm = category.strip()
@@ -345,12 +347,12 @@ class ProviderRegistry:
         pid = (provider_id or "").strip()
         if not pid:
             return False
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             return pid in self._merged_unlocked()
 
     def get_provider(self, provider_id: str) -> ProviderProfile:
         pid = (provider_id or "").strip()
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             merged = self._merged_unlocked()
             if pid not in merged:
                 raise KeyError(f"ProviderProfile not found: {provider_id}")
@@ -367,7 +369,7 @@ class ProviderRegistry:
         stored.builtin = pid in BUILTIN_PROVIDERS
         stored.default_currency = (stored.default_currency or "CNY").strip().upper()
 
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             overrides = self._load_overrides_unlocked()
             overrides[pid] = stored
             self._save_overrides_unlocked(overrides)
@@ -378,7 +380,7 @@ class ProviderRegistry:
         pid = (provider_id or "").strip()
         if not pid:
             return False
-        with self._lock:
+        with self._lock, interprocess_lock(self.lock_path):
             overrides = self._load_overrides_unlocked()
             if pid in BUILTIN_PROVIDERS:
                 if pid in overrides:
