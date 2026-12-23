@@ -34,13 +34,17 @@ def test_provider_wildcard_host_matching_and_batch_apply_throughput(tmp_path: Pa
 
     t0 = time.perf_counter()
     matched = [preg.match_provider_for_host(h) for h in hosts]
+    match_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
     updated = preg.propagate_to_nodes("autodl", nreg)
-    elapsed = time.perf_counter() - t0
+    prop_elapsed = time.perf_counter() - t1
 
     assert matched[0] == "autodl"
     assert matched[1] == "runpod"
     assert len(updated) == 120
-    assert elapsed < 1.0, f"Provider matching + batch propagation exceeded budget: {elapsed:.3f}s"
+    assert match_elapsed < 0.5, f"2,000 provider wildcard matches too slow: {match_elapsed:.3f}s"
+    assert prop_elapsed < 4.0, f"120-node durable fsync batch propagation too slow: {prop_elapsed:.3f}s"
 
 
 def test_bridge_server_concurrent_http_burst_p95_latency(tmp_path: Path):

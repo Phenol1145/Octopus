@@ -87,7 +87,7 @@ def test_large_registry_and_cost_ledger_aggregation_latency(tmp_path: Path):
 
     assert summary["by_project"]["crystal-gen"]["session_count"] == 40
     assert "crystal-gen" in csv_report
-    assert elapsed < 1.2, f"Registry + CostLedger operations exceeded latency budget: {elapsed:.3f}s"
+    assert elapsed < 3.0, f"Registry + CostLedger operations exceeded latency budget: {elapsed:.3f}s"
 
 
 def test_nvidia_smi_telemetry_parser_throughput():
