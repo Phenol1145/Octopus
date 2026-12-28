@@ -171,3 +171,18 @@ def test_unconfirmed_order_survives_cli_restart(tmp_path, monkeypatch):
     with pytest.raises(cli.UsageError, match="Unresolved purchase"):
         asyncio.run(cli.run(args))
     assert request.await_count == 2
+
+
+def test_legacy_colab_alias_does_not_trigger_ssh_proxy(tmp_path, monkeypatch):
+    from octopus.models import ComputeNode
+
+    saved = ComputeNode("old", "old.colab.local", auth_type="ssh_config",
+                        ssh_config_alias="old", provider="colab")
+    NodeRegistry(tmp_path).upsert_node(saved)
+    plugin = sources.require("colab")
+    run = AsyncMock(return_value=CommandResult("old", "probe", 1, "", "", .01))
+    monkeypatch.setattr(plugin, "run_colab_command", run)
+    monkeypatch.setattr("octopus.transport.build_ssh_argv", lambda *a, **kw: pytest.fail("Unexpected SSH"))
+    rows = asyncio.run(cli.run(["--data-dir", str(tmp_path), "gpu", "--all"]))["nodes"]
+    run.assert_awaited_once()
+    assert not rows[0]["reachable"]

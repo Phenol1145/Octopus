@@ -5,7 +5,10 @@ from octopus.sources import require
 
 def is_colab_cli_node(node: ComputeNode) -> bool:
     """Return True if `node` should be operated through `colab-cli` rather than OpenSSH."""
-    return node.auth_type == "colab_cli" or node.host.lower().startswith("colab://")
+    # Legacy proxy aliases can allocate a paid runtime on an SSH connection.
+    # Only the named-session transport is suitable for automated probes.
+    return (node.auth_type == "colab_cli" or node.provider == "colab"
+            or node.host.lower().startswith("colab://") or node.host.lower().endswith(".colab.local"))
 
 
 def resolve_colab_session(node: ComputeNode) -> str:

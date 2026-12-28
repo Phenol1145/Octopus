@@ -44,9 +44,7 @@ extra_env = req.get("env") or {}
 stdin_b64 = req.get("stdin_b64")
 timeout = float(req.get("timeout") or 60.0)
 
-s = state.store.get(session_name)
-if s is None:
-    s = state.get_session(session_name, ignore_missing_session=True)
+s = state.get_session(session_name, ignore_missing_session=True)
 if s is None:
     print("__OCTOPUS_COLAB_ERR__" + json.dumps({"error": f"Colab session '{session_name}' not found"}))
     sys.exit(2)
@@ -136,9 +134,7 @@ direction = req["direction"]
 excludes = req.get("excludes") or []
 dry_run = bool(req.get("dry_run", False))
 
-s = state.store.get(session_name)
-if s is None:
-    s = state.get_session(session_name, ignore_missing_session=True)
+s = state.get_session(session_name, ignore_missing_session=True)
 if s is None:
     print("__OCTOPUS_SYNC_RES__" + json.dumps({"ok": False, "exit_code": 2, "stdout": "", "stderr": f"Colab session '{session_name}' not found"}))
     sys.exit(0)

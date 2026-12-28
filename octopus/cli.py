@@ -15,6 +15,7 @@ import shlex
 import sys
 
 from octopus import __version__, sources
+from octopus.colab import is_colab_cli_node
 from octopus.cost import CostLedger
 from octopus.filelock import interprocess_lock
 from octopus.jobs import JobManager
@@ -211,7 +212,7 @@ def _source(node):
         return node.auth_type[7:]
     if node.provider in sources.OPTIONAL:
         return node.provider
-    if node.auth_type == "colab_cli" or node.host.startswith("colab://"):
+    if is_colab_cli_node(node):
         return "colab"
     if node.auth_type == "compshare_cli":
         return "compshare"

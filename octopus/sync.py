@@ -377,7 +377,9 @@ async def sync_files(
     active_excludes = list(DEFAULT_EXCLUDES) if excludes is None else list(excludes)
     from octopus.colab import is_colab_cli_node, sync_colab_files
 
-    if is_colab_cli_node(node) and subprocess_runner is None:
+    if is_colab_cli_node(node):
+        if subprocess_runner is not None:
+            raise ValueError("Cannot use an SSH runner with a Colab session")
         return await sync_colab_files(
             node=node,
             local_path=local_path,
