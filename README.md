@@ -2,30 +2,48 @@
 
 <img src="assets/logo.png" alt="Octopus Logo" width="136" />
 
-# Octopus (`v1.0.0`)
+# Octopus (`v1.1.0`)
 
-**Tool-Neutral Multi-Tentacle SSH / Colab / Slurm Cloud Compute Orchestrator, Standalone Web Console, Cooperative Multi-Agent Workspace Isolation & Cost Accounting Engine**
+**Tool-Neutral Multi-Tentacle SSH / Colab / Slurm / CompShare Cloud Compute Orchestrator, Standalone Web Console, Cooperative Multi-Agent Workspace Isolation & Cost Accounting Engine**
 
 [![CI](https://github.com/Phenol1145/Octopus/actions/workflows/ci.yml/badge.svg)](https://github.com/Phenol1145/Octopus/actions/workflows/ci.yml)
-[![version](https://img.shields.io/badge/version-1.0.0-0ea5e9)](pyproject.toml)
-[![tests](https://img.shields.io/badge/tests-144%20py%20%2B%2014%20js%20passed-10b981)](tests/)
+[![version](https://img.shields.io/badge/version-1.1.0-0ea5e9)](pyproject.toml)
+[![tests](https://img.shields.io/badge/tests-3%20groups-10b981)](tests/)
 [![python](https://img.shields.io/badge/python-3.11%2B-3b82f6)](pyproject.toml)
 [![web-ui](https://img.shields.io/badge/Web--UI-127.0.0.1%3A27182-14b8a6)](octopus/web.py)
 [![mcp-app](https://img.shields.io/badge/MCP%20App-SEP--1865-8b5cf6)](ui/)
 [![chrome-mv3](https://img.shields.io/badge/Browser%20Companion-Manifest%20V3-f59e0b)](browser-extension/)
 [![license](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
-[Quick Start](#-quick-start) · [Standalone Web-UI & Multi-Agent Isolation](#-standalone-web-ui--cooperative-workspaces) · [What Octopus Can Do](#what-octopus-can-do) · [Browser Companion](#browser-companion-extension) · [3-Group CI Governance](#-3-group-ci--evolutionary-test-governance) · [Architecture](#architecture) · [License](#license)
+[CLI & source plugins](docs/CLI.md) · [Quick Start](#-quick-start) · [Standalone Web-UI & Multi-Agent Isolation](#-standalone-web-ui--cooperative-workspaces) · [What Octopus Can Do](#what-octopus-can-do) · [Browser Companion](#browser-companion-extension) · [3-Group CI Governance](#-3-group-ci--evolutionary-test-governance) · [Architecture](#architecture) · [License](#license)
 
 </div>
 
 ---
 
+## octopus-cli
+
+Install the core with Python 3.11+ in a virtual environment. SSH is built in.
+Add only the source packages you use, in the same environment as the CLI.
+
+```sh
+git clone https://github.com/Phenol1145/Octopus.git
+cd Octopus
+python -m pip install .
+python -m pip install ./sources/compshare
+octopus-cli source list
+octopus-cli node list
+```
+
+[CLI guide and plugin API](docs/CLI.md) covers independent CompShare (优云智算), Colab and
+Slurm installs, credentials, job previews, GPU checks, file transfers and local costs.
+The checkout launchers continue to load the three adapters from this repository.
+
 ## What is Octopus?
 
 **Octopus** (`octopus`) is a **host-neutral** multi-cluster cloud GPU orchestrator that works across **Codex / GPT, Claude Code, Cursor, Gemini CLI, standalone browsers, and Google Antigravity**. It combines **standalone & embedded Web-UI management**, **cooperative `public` / `private` multi-agent workspace isolation**, **real-time CNY/USD/CU cost accounting**, **zero-leakage credential safety**, **direct WebDAV / cloud-drive staging**, and a **Chrome / Edge Manifest V3 Browser Companion**.
 
-| Capability | Raw Terminal / Single-Host Plugin | Octopus `v1.0.0` |
+| Capability | Raw Terminal / Single-Host Plugin | Octopus `v1.1.0` |
 | :--- | :--- | :--- |
 | **Tool-Neutral Configuration** | Locked inside one IDE or manual JSON editing | **Standalone Web Console (`./bin/octopus-web --open`)** on `127.0.0.1:27182` + 1-click MCP config generator for Codex/Claude/Cursor/Antigravity + embedded MCP App |
 | **Multi-Agent Coexistence** | Concurrent GPT & Antigravity agents overwrite `nodes.json` or kill each other's GPUs | **Cooperative `public` / `private` workspaces** (`octopus_workspace_context`), non-mandatory `advisory_conflict` guards, foreign Colab immunity & re-entrant `flock` locking |
@@ -196,7 +214,7 @@ Octopus/
 
 | Document | Description |
 | :--- | :--- |
-| [CHANGELOG.md](CHANGELOG.md) | Release history (`v1.0.0`, `v0.2.0`, `v0.1.0`) and milestone breakdown |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v1.1.0`, `v1.0.0`, `v0.2.0`, `v0.1.0`) and milestone breakdown |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Domain specification, security model, cooperative isolation & module boundaries |
 | [skills/octopus-compute/SKILL.md](skills/octopus-compute/SKILL.md) | Agent orchestration workflow for SSH, Colab, Slurm, WebDAV & workspace hygiene |
 | [skills/octopus-credentials/SKILL.md](skills/octopus-credentials/SKILL.md) | Safe `~/.env` credential verification & enrollment protocol |

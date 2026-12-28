@@ -16,7 +16,7 @@ from typing import Any
 import uuid
 
 from octopus.filelock import interprocess_lock
-from octopus.models import CommandResult, ComputeNode, RemoteJob
+from octopus.models import CommandResult, ComputeNode, RemoteJob, compshare_instance_id, is_compshare_node
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -28,6 +28,12 @@ def _validate_job_id(job_id: str) -> str:
     if not cleaned or cleaned in {".", ".."} or not _SAFE_JOB_ID_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid job_id: {job_id!r}")
     return cleaned
+
+
+def _check_job_target(job: RemoteJob, node: ComputeNode) -> None:
+    if job.provider_instance_id is not None or is_compshare_node(node):
+        if job.node_id != node.node_id or job.provider_instance_id != compshare_instance_id(node):
+            raise ValueError("CompShare job does not belong to this instance")
 
 
 def _expand_workdir_expr(workdir: str) -> str:
@@ -90,6 +96,7 @@ def build_detached_launch_script(
     env_vars: dict[str, str] | None = None,
     auto_shutdown: bool = False,
     shutdown_cmd: str = "sudo -n shutdown -h now || shutdown -h now",
+    isolated_session: bool = False,
 ) -> str:
     """Build a self-recording detached remote launch script with tmux -> nohup fallback."""
     jid = _validate_job_id(job_id)
@@ -163,6 +170,16 @@ def build_detached_launch_script(
         '  echo "PID=$_oct_pid"',
         "fi",
     ]
+    if isolated_session:
+        # A private process group gives the stop command an exact, verifiable target.
+        # A collision (including a repeated launch) must not erase an existing job.
+        outer_lines = [
+            "set -e", "command -v setsid >/dev/null", "command -v nohup >/dev/null",
+            'mkdir -p "$HOME/.octopus/jobs"', f"mkdir -m 700 {remote_dir}",
+            f"cat <<'{delim}' > {remote_dir}/run.sh", run_sh_body.rstrip("\n"), delim,
+            f"nohup setsid bash {remote_dir}/run.sh > {remote_dir}/stdout.log 2>&1 < /dev/null &",
+            '_oct_pid=$!', 'echo "BACKEND=nohup"', 'echo "PID=$_oct_pid"',
+        ]
     return "\n".join(outer_lines) + "\n"
 
 
@@ -246,6 +263,13 @@ class JobManager:
         workspace_id: str = "public",
         visibility: str = "public",
     ) -> RemoteJob:
+        cs = is_compshare_node(node)
+        instance_id = compshare_instance_id(node) if cs else None
+        if cs:
+            if auto_shutdown:
+                raise ValueError("CompShare requires explicit provider shutdown")
+            if any(k.upper().startswith(("COMPSHARE_", "UCLOUD_")) for k in env_vars or ()):
+                raise ValueError("Do not forward local cloud credentials to a remote job")
         job_id = f"job-{uuid.uuid4().hex[:8]}"
         effective_workdir = workdir if workdir is not None else node.workdir
         shutdown_cmd = node.lifecycle.shutdown_command or "sudo -n shutdown -h now || shutdown -h now"
@@ -258,9 +282,42 @@ class JobManager:
             env_vars=env_vars,
             auto_shutdown=auto_shutdown,
             shutdown_cmd=shutdown_cmd,
+            isolated_session=cs,
         )
 
-        res = await _invoke_runner(runner, node, launch_script)
+        job = RemoteJob(
+            job_id=job_id,
+            node_id=node.node_id,
+            name=name or job_id,
+            command=command,
+            workdir=effective_workdir,
+            backend="nohup",
+            gpu_indices=list(gpu_indices) if gpu_indices else [],
+            status="unknown",
+            remote_dir=f"~/.octopus/jobs/{job_id}",
+            exit_code=None,
+            project=project,
+            experiment=experiment,
+            started_at=time.time(),
+            finished_at=None,
+            auto_shutdown=auto_shutdown,
+            provider_instance_id=instance_id,
+            owner_agent=owner_agent,
+            workspace_id=workspace_id,
+            visibility=visibility,
+        )
+        if cs:
+            # Reserve the ID before the first side effect. Lost acknowledgements
+            # must remain visible to status queries and the cloud shutdown guard.
+            self.upsert_job(job)
+        try:
+            res = await _invoke_runner(runner, node, launch_script)
+        except Exception:
+            if not cs:
+                raise
+            raise RuntimeError(f"CompShare launch unconfirmed. Check job {job_id} before retrying.") from None
+        if cs and (res.exit_code != 0 or res.timed_out):
+            raise RuntimeError(f"CompShare launch unconfirmed. Inspect ~/.octopus/jobs/{job_id} before retrying.")
         if res.exit_code != 0:
             raise RuntimeError(
                 f"Failed to launch job {job_id} on {node.node_id} (exit {res.exit_code}): {res.stderr or res.stdout}"
@@ -269,36 +326,14 @@ class JobManager:
         kv = _parse_kv_lines(res.stdout)
         backend = kv.get("BACKEND", "nohup")
         pid_raw = kv.get("PID", "")
-        pid = int(pid_raw) if pid_raw.isdigit() else None
-        tmux_session = f"oct_{job_id}" if backend == "tmux" else None
-
-        job = RemoteJob(
-            job_id=job_id,
-            node_id=node.node_id,
-            name=name or job_id,
-            command=command,
-            workdir=effective_workdir,
-            backend=backend,
-            gpu_indices=list(gpu_indices) if gpu_indices else [],
-            status="running",
-            pid=pid,
-            tmux_session=tmux_session,
-            remote_dir=f"~/.octopus/jobs/{job_id}",
-            exit_code=None,
-            project=project,
-            experiment=experiment,
-            started_at=time.time(),
-            finished_at=None,
-            auto_shutdown=auto_shutdown,
-            owner_agent=owner_agent,
-            workspace_id=workspace_id,
-            visibility=visibility,
-        )
-        with self._lock, interprocess_lock(self.lock_path):
-            self._load()
-            self._jobs[job.job_id] = job
-            self._save()
-        return job
+        if cs and (kv.get("BACKEND") != "nohup" or not re.fullmatch(r"[1-9][0-9]{0,8}", pid_raw)
+                   or int(pid_raw) <= 1):
+            raise RuntimeError(f"Missing CompShare session identity. Inspect ~/.octopus/jobs/{job_id} before retrying.")
+        job.backend = backend
+        job.pid = int(pid_raw) if pid_raw.isdigit() else None
+        job.tmux_session = f"oct_{job_id}" if backend == "tmux" else None
+        job.status = "running"
+        return self.upsert_job(job)
 
     def upsert_job(self, job: RemoteJob) -> RemoteJob:
         """Persist updated job metadata (such as cooperative ownership/visibility) to `jobs.json`."""
@@ -345,9 +380,21 @@ class JobManager:
         runner: Any,
     ) -> RemoteJob:
         job = self.get_job(job_id)
+        _check_job_target(job, node)
         jid = _validate_job_id(job.job_id)
         fallback_pid = str(job.pid) if job.pid is not None else ""
         tmux_sess = job.tmux_session or f"oct_{jid}"
+
+        if is_compshare_node(node):
+            tmux_probe = ""
+            # A child may keep running after the session leader exits.
+            alive_probe = (
+                'if [[ "$_pid" =~ ^[1-9][0-9]{0,8}$ && "$_pid" != 1 ]] && '
+                '{ kill -0 -- "-$_pid" 2>/dev/null || kill -0 "$_pid" 2>/dev/null; }; then _alive=1; fi'
+            )
+        else:
+            tmux_probe = f'if command -v tmux >/dev/null 2>&1 && tmux has-session -t "{tmux_sess}" 2>/dev/null; then _alive=1; fi'
+            alive_probe = 'if [ "$_alive" -eq 0 ] && [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then _alive=1; fi'
 
         probe_cmd = "\n".join(
             [
@@ -357,11 +404,12 @@ class JobManager:
                 '_fin=""',
                 'if [ -f "$_dir/finished_at" ]; then _fin=$(cat "$_dir/finished_at" 2>/dev/null | tr -d \'[:space:]\'); fi',
                 "_alive=0",
-                f'if command -v tmux >/dev/null 2>&1 && tmux has-session -t "{tmux_sess}" 2>/dev/null; then _alive=1; fi',
+                tmux_probe,
                 '_pid=""',
                 'if [ -f "$_dir/pid" ]; then _pid=$(cat "$_dir/pid" 2>/dev/null | tr -d \'[:space:]\'); fi',
                 f'if [ -z "$_pid" ]; then _pid="{fallback_pid}"; fi',
-                'if [ "$_alive" -eq 0 ] && [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then _alive=1; fi',
+                alive_probe,
+                'echo "PID=$_pid"',
                 'echo "EXIT_CODE=$_ec"',
                 'echo "FINISHED_AT=$_fin"',
                 'echo "ALIVE=$_alive"',
@@ -371,7 +419,19 @@ class JobManager:
         res = await _invoke_runner(runner, node, probe_cmd)
         kv = _parse_kv_lines(res.stdout)
 
-        if res.exit_code != 0 and "ALIVE" not in kv and "EXIT_CODE" not in kv:
+        missing = res.exit_code != 0 and "ALIVE" not in kv and "EXIT_CODE" not in kv
+        recovered_pid = None
+        if is_compshare_node(node):
+            raw_pid = kv.get("PID", "")
+            if re.fullmatch(r"[1-9][0-9]{0,8}", raw_pid) and int(raw_pid) > 1:
+                recovered_pid = int(raw_pid)
+            # A missing launch acknowledgement and no PID/exit file can mean
+            # the remote shell hasn't started yet, not a confirmed shutdown.
+            missing = (res.exit_code != 0 or res.timed_out or kv.get("ALIVE") not in {"0", "1"}
+                       or not re.fullmatch(r"(?:-?[0-9]{1,3})?", kv.get("EXIT_CODE", "invalid"))
+                       or (job.pid is None and recovered_pid is None and not kv.get("EXIT_CODE"))
+                       or (job.pid is not None and raw_pid and recovered_pid != job.pid))
+        if missing:
             with self._lock, interprocess_lock(self.lock_path):
                 self._load()
                 stored = self._jobs.get(job.job_id, job)
@@ -399,6 +459,8 @@ class JobManager:
         with self._lock, interprocess_lock(self.lock_path):
             self._load()
             stored = self._jobs.get(job.job_id, job)
+            if stored.pid is None and recovered_pid is not None:
+                stored.pid = recovered_pid
             if stored.status == "stopped":
                 if stored.finished_at is None:
                     stored.finished_at = parsed_fin or time.time()
@@ -423,10 +485,16 @@ class JobManager:
         lines: int = 80,
     ) -> str:
         job = self.get_job(job_id)
+        _check_job_target(job, node)
         jid = _validate_job_id(job.job_id)
         n = max(1, int(lines))
-        cmd = f'tail -n {n} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null || true'
-        res = await _invoke_runner(runner, node, cmd)
+        cmd = f'tail -n {n} "$HOME/.octopus/jobs/{jid}/stdout.log" 2>/dev/null'
+        try:
+            res = await _invoke_runner(runner, node, cmd)
+        except Exception:
+            raise RuntimeError("Unable to retrieve remote job logs") from None
+        if res.exit_code != 0 or res.timed_out:
+            raise RuntimeError("Unable to retrieve remote job logs")
         return res.stdout
 
     async def stop_job(
@@ -436,9 +504,36 @@ class JobManager:
         runner: Any,
     ) -> RemoteJob:
         job = self.get_job(job_id)
+        _check_job_target(job, node)
         jid = _validate_job_id(job.job_id)
         tmux_sess = job.tmux_session or f"oct_{jid}"
         fallback_pid = str(job.pid) if job.pid is not None else ""
+
+        if is_compshare_node(node):
+            if job.status not in ("running", "unknown"):
+                return job
+            if job.backend != "nohup" or type(job.pid) is not int or job.pid <= 1:
+                raise RuntimeError("No verified CompShare session to stop")
+            # Require a matching PID file, session leader and script, in case the
+            # instance rebooted or the PID was reused. Never kill another group.
+            stop_cmd = "\n".join([
+                f'_dir="$HOME/.octopus/jobs/{jid}"', f"_pid={job.pid}",
+                '[ -d "$_dir" ] || exit 1', '[ ! -f "$_dir/exit_code" ] || exit 0',
+                '[ "$(cat "$_dir/pid")" = "$_pid" ] || exit 1',
+                '_pgid=$(ps -p "$_pid" -o pgid= | tr -d " ")',
+                '[ "$_pgid" = "$_pid" ] || exit 1',
+                r"""tr '\0' '\n' < "/proc/$_pid/cmdline" | grep -Fxq -- "$_dir/run.sh" || exit 1""",
+                'kill -TERM -- "-$_pid" || exit 1',
+                'for _ in {1..20}; do kill -0 -- "-$_pid" 2>/dev/null || exit 0; sleep 0.1; done',
+                'exit 1',
+            ])
+            result = await _invoke_runner(runner, node, stop_cmd)
+            if result.exit_code != 0 or result.timed_out:
+                raise RuntimeError("CompShare stop unconfirmed. Check job status.")
+            updated = await self.refresh_job(job_id, node, runner)
+            if updated.status in ("running", "unknown"):
+                raise RuntimeError("CompShare process exit unconfirmed. Check job status.")
+            return updated
 
         stop_cmd = "\n".join(
             [

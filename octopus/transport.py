@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ from typing import Any
 import uuid
 
 from octopus.colab import is_colab_cli_node, run_colab_command
-from octopus.models import CommandResult, ComputeNode
+from octopus.models import CommandResult, ComputeNode, compshare_instance_id, is_compshare_node
 from octopus.ssh_parser import build_ssh_argv
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -143,7 +144,7 @@ def _prepend_remote_env(command: str, env: dict[str, str] | None) -> str:
         return command
     exports: list[str] = []
     for key, val in env.items():
-        if not _ENV_KEY_RE.match(key):
+        if not _ENV_KEY_RE.fullmatch(key):
             raise ValueError(f"Invalid environment variable identifier: {key!r}")
         exports.append(f"{key}={shlex.quote(str(val))}")
     return f"export {' '.join(exports)}; {command}"
@@ -176,7 +177,7 @@ class SSHTransport:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         default_ctl = self.data_dir / "ctl"
-        if subprocess_runner is None and len(str(default_ctl)) + 60 >= 100:
+        if os.name == "posix" and subprocess_runner is None and len(str(default_ctl)) + 60 >= 100:
             self.control_dir = Path(f"/tmp/oct-ctl-{os.getuid()}")
         else:
             self.control_dir = default_ctl
@@ -200,6 +201,31 @@ class SSHTransport:
         env: dict[str, str] | None = None,
         stdin_data: str | None = None,
     ) -> CommandResult:
+        if is_compshare_node(node):
+            from octopus import compshare
+
+            instance = compshare_instance_id(node)
+            if stdin_data is not None:
+                raise ValueError("CompShare CLI does not support stdin forwarding")
+            if not isinstance(command, str) or not command.strip() or chr(0) in command:
+                raise ValueError("Expected a nonempty CompShare command")
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Invalid CompShare command timeout")
+            if any(key.upper().startswith(("COMPSHARE_", "UCLOUD_")) for key in env or ()):
+                raise ValueError("Do not forward local cloud credentials to a remote process")
+            start = time.monotonic()
+            timed_out = False
+            try:
+                code, out, err = await compshare.ssh(instance, _prepend_remote_env(command, env), timeout=timeout)
+            except TimeoutError:
+                timed_out = True
+                code, out, err = 124, "", "CompShare command timed out. Check remote status before retrying."
+            except compshare.CompShareError:
+                code, out, err = 1, "", "CompShare command unconfirmed. Check remote status before retrying."
+            # The expanded command can contain environment values or job metadata.
+            return CommandResult(node.node_id, "compshare ssh", code, out, err,
+                                 time.monotonic() - start, timed_out=timed_out)
+
         if is_colab_cli_node(node):
             return await run_colab_command(
                 node,
@@ -209,6 +235,18 @@ class SSHTransport:
                 stdin_data=stdin_data,
                 subprocess_runner=self._subprocess_runner,
             )
+
+        if node.auth_type.startswith("source:"):
+            from octopus.sources import require
+
+            if node.auth_type != "source:" + node.provider:
+                raise ValueError("Mismatched source and provider")
+            result = await require(node.provider).run(
+                node, command, timeout=timeout, env=env, stdin_data=stdin_data
+            )
+            if not isinstance(result, CommandResult) or result.node_id != node.node_id:
+                raise ValueError("Invalid source response")
+            return result
 
         remote_cmd = _prepend_remote_env(command, env)
         argv = build_ssh_argv(node, remote_cmd=remote_cmd, control_dir=str(self.control_dir))

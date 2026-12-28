@@ -58,6 +58,23 @@
           "tests/security/test_sec_v1_0_webui_loopback_csrf.py"
         ]
       }
+    },
+    {
+      "version": "1.1.0",
+      "summary": "Cross-platform octopus-cli and CompShare provider integration",
+      "unit_groups": {
+        "functional": [
+          "tests/functional/test_cli.py",
+          "tests/functional/test_compshare.py",
+          "tests/functional/test_compshare_transport.py"
+        ],
+        "performance": [
+          "tests/performance/test_perf_cli.py"
+        ],
+        "security": [
+          "tests/security/test_sec_cli.py"
+        ]
+      }
     }
   ]
 }

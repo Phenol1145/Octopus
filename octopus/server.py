@@ -17,8 +17,10 @@ from mcp.types import CallToolResult, TextContent
 from octopus.bridge import DEFAULT_BRIDGE_PORT, BridgeServer, _slug_env_suffix, upsert_env_secret
 from octopus.colab import is_colab_cli_node, stop_colab_session
 from octopus.cost import GPU_PRICE_CATALOG, CostLedger, estimate_cost, suggest_gpu_rate
+from octopus import sources
 from octopus.jobs import JobManager
 from octopus.models import (
+    is_compshare_node,
     ComputeNode,
     CostPolicy,
     LifecyclePolicy,
@@ -33,7 +35,6 @@ from octopus.providers import (
     inspect_ssh_command_explicit_fields,
 )
 from octopus.registry import NodeRegistry
-from octopus.slurm import SlurmClient
 from octopus.ssh_parser import parse_ssh_command
 from octopus.storage import CloudStorageBridge, StorageRegistry
 from octopus.sync import sync_files
@@ -90,7 +91,6 @@ class OctopusContext:
         self.runner = runner or SSHTransport(self.data_dir, env_path=self.env_path)
         self.ledger = CostLedger(self.data_dir)
         self.jobs = JobManager(self.data_dir)
-        self.slurm = SlurmClient()
         self.storage_registry = StorageRegistry(self.data_dir)
         self.storage = CloudStorageBridge(self.storage_registry, env_path=self.env_path)
         self.bridge = BridgeServer(
@@ -109,6 +109,10 @@ class OctopusContext:
         self.idle_since_map: dict[str, float | None] = {}
         self.last_probe_ts: dict[str, float] = {}
         self.latest_slurm_jobs: list[dict[str, Any]] = []
+
+    @property
+    def slurm(self):
+        return sources.require("slurm").SlurmClient()
 
     def record_probe_and_lifecycle(self, node: ComputeNode, tel: NodeTelemetry) -> dict[str, Any]:
         now = time.time()
@@ -287,6 +291,44 @@ def create_octopus_server(
             "mcp_configs": ctx.build_mcp_configs(),
             "web_console_url": ctx.bridge.url,
         }
+
+    @mcp.tool()
+    def octopus_source_list() -> dict[str, Any]:
+        """List local compute source plugins without loading vendor credentials."""
+        return {"sources": sources.list_sources()}
+
+    @mcp.tool()
+    async def octopus_compshare_status() -> dict[str, Any]:
+        """Inspect local CompShare CLI version and credential presence without contacting the cloud."""
+        return await sources.require("compshare").status()
+
+    @mcp.tool()
+    async def octopus_compshare_instances() -> dict[str, Any]:
+        """List CompShare account instances without credentials or connection details."""
+        return {"instances": await sources.require("compshare").instances()}
+
+    @mcp.tool()
+    async def octopus_compshare_zones() -> dict[str, Any]:
+        """List CompShare regions and zones."""
+        return {"zones": await sources.require("compshare").zones()}
+
+    @mcp.tool()
+    async def octopus_compshare_images(region: str, zone: str) -> dict[str, Any]:
+        """List platform images available for CompShare."""
+        return {"images": await sources.require("compshare").images(region, zone)}
+
+    @mcp.tool()
+    async def octopus_compshare_capacity(region: str, zone: str, gpu: str, image: str) -> dict[str, Any]:
+        """List available CompShare Postpay configurations with a 100 GiB data disk."""
+        return {"specs": await sources.require("compshare").capacity(region, zone, gpu, image)}
+
+    @mcp.tool()
+    async def octopus_compshare_quote(
+        region: str, zone: str, gpu: str, image: str, count: int, cpu: int,
+        memory_gib: int, disk_gib: int = 100,
+    ) -> dict[str, Any]:
+        """Dry-run a Postpay quote for ONE CompShare instance with count GPUs. No purchase."""
+        return await sources.require("compshare").quote(region, zone, gpu, image, count, cpu, memory_gib, disk_gib)
 
     @mcp.tool()
     def octopus_provider_list(category: str | None = None) -> dict[str, Any]:
@@ -498,6 +540,7 @@ def create_octopus_server(
         """Register or update an SSH / AutoDL / RunPod / Vast.ai / Slurm / custom-provider compute node.
 
         Pass either `ssh_command` (e.g. 'ssh -p 38122 root@connect.westb.seetacloud.com') or explicit `host`/`port`/`user`.
+        For CompShare pass provider="compshare" and the instance ID as host, without login details.
         Omitted fields automatically inherit from the matched or specified `ProviderProfile`.
         Never pass plaintext passwords; store secrets in ~/.env and pass `password_env_var`.
         """
@@ -808,6 +851,10 @@ def create_octopus_server(
     ) -> dict[str, Any]:
         """Stop active compute billing and execute the node's shutdown/release hook (respecting cooperative ownership unless force=True)."""
         node = ctx.registry.get_node(node_id)
+        if execute_remote_shutdown and is_colab_cli_node(node):
+            sources.require("colab")
+        if is_compshare_node(node):
+            raise ValueError("Use octopus-cli compshare stop NODE to preview a verified shutdown")
         conflict = check_cooperative_action(
             node,
             ctx.workspace,

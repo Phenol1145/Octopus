@@ -3,6 +3,13 @@
 All notable changes to **Octopus** (`octopus-compute`) are documented in this file.
 Every release is verified by `scripts/verify_test_groups.py` against `tests/suite_manifest.json`, appending new test unit groups across **`functional`**, **`performance`**, and **`security`**.
 
+## [1.1.0] - 2026-12-28
+
+- Added `octopus-cli` for local node registration, parallel GPU probes, jobs, file sync, Slurm, and cost estimates.
+- Split CompShare, Colab and Slurm into independently installable distributions discovered via `octopus.sources.v1`. Source checkout launchers keep their existing adapters.
+- Added CompShare inventory and price previews in the CLI and MCP. The CLI supports explicit single-instance creation with a price ceiling and verified shutdown. No delete or automatic purchase path is included.
+- Added Windows registry locks, fail-closed GPU selection on unknown telemetry, and isolated installation and removal tests for Windows, macOS and Linux.
+
 ## [1.0.0] - 2026-12-22
 
 ### Added
