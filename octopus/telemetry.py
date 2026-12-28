@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any
 
-from octopus.models import ComputeNode, GpuProcess, GpuTelemetry, NodeTelemetry
+from octopus.models import ComputeNode, GpuProcess, GpuTelemetry, NodeTelemetry, is_compshare_node
 
 _KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
@@ -78,18 +78,18 @@ def build_probe_command() -> str:
     )
 
 
-def _parse_float(token: str) -> float:
-    """Convert numeric tokens safely, mapping [N/A], [Not Supported], N/A, or empty strings to 0.0."""
+def _parse_float(token: str, fallback: float = 0.0) -> float:
+    """Convert numeric tokens safely, mapping [N/A], [Not Supported], N/A, or empty strings to the fallback."""
     cleaned = token.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1].strip()
     if cleaned.lower() in _NA_TOKENS:
-        return 0.0
+        return fallback
     try:
         val = float(cleaned)
     except ValueError:
-        return 0.0
-    return val if math.isfinite(val) else 0.0
+        return fallback
+    return val if math.isfinite(val) else fallback
 
 
 def _split_sections(stdout: str) -> dict[str, list[str]]:
@@ -206,13 +206,16 @@ def _parse_gpus(lines: list[str]) -> tuple[list[GpuTelemetry], dict[str, int], d
         if len(parts) < 10:
             parts.extend([""] * (10 - len(parts)))
 
+        used = _parse_float(parts[3], fallback=-1.0)
+        util = _parse_float(parts[5], fallback=-1.0)
         gpu = GpuTelemetry(
+            idle_metrics_known=used >= 0 and 0 <= util <= 100,
             index=gpu_idx,
             name=parts[1],
             uuid=parts[2],
-            memory_used_mib=_parse_float(parts[3]),
+            memory_used_mib=max(0.0, used),
             memory_total_mib=_parse_float(parts[4]),
-            utilization_gpu_pct=_parse_float(parts[5]),
+            utilization_gpu_pct=max(0.0, util),
             utilization_mem_pct=_parse_float(parts[6]),
             temperature_c=_parse_float(parts[7]),
             power_draw_w=_parse_float(parts[8]),
@@ -315,11 +318,11 @@ async def probe_node(node: ComputeNode, runner: Any, timeout: float = 15.0) -> N
             node_id=node.node_id,
             reachable=False,
             latency_ms=elapsed_ms,
-            error=str(exc).strip() or exc.__class__.__name__,
+            error="CompShare probe failed" if is_compshare_node(node) else str(exc).strip() or exc.__class__.__name__,
         )
 
     if res.exit_code != 0 or res.timed_out:
-        err = res.stderr.strip()
+        err = "" if is_compshare_node(node) else res.stderr.strip()
         if not err:
             err = "timed out" if (res.timed_out and res.exit_code == 0) else f"exit {res.exit_code}"
         return NodeTelemetry(
@@ -367,7 +370,7 @@ def pick_idle_gpus(
     eligible = [
         gpu
         for gpu in telemetry.gpus
-        if gpu.memory_free_mib >= min_free_mib and gpu.utilization_gpu_pct <= max_util_pct
+        if gpu.idle_metrics_known and gpu.memory_free_mib >= min_free_mib and gpu.utilization_gpu_pct <= max_util_pct
     ]
     eligible.sort(key=lambda g: (g.utilization_gpu_pct, -g.memory_free_mib, g.index))
     return [g.index for g in eligible[:count]]
@@ -401,6 +404,9 @@ def evaluate_idle_lifecycle(
         if telemetry.processes:
             is_idle = False
             reason = f"active GPU compute processes ({len(telemetry.processes)})"
+        elif any(not gpu.idle_metrics_known for gpu in telemetry.gpus):
+            is_idle = False
+            reason = "GPU utilization or used memory unavailable"
         else:
             over_util = [g for g in telemetry.gpus if g.utilization_gpu_pct > threshold]
             if over_util:
@@ -438,7 +444,7 @@ def evaluate_idle_lifecycle(
     idle_since = now if idle_since_ts is None else float(idle_since_ts)
     idle_minutes = max(0.0, now - idle_since) / 60.0
     alert = idle_minutes >= policy.idle_timeout_minutes
-    should_shutdown = bool(alert and policy.auto_shutdown_on_idle)
+    should_shutdown = bool(alert and policy.auto_shutdown_on_idle and not is_compshare_node(node))
 
     if should_shutdown:
         idle_reason = (

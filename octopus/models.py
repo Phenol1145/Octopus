@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import re
 import time
 from typing import Any
 
@@ -68,7 +69,7 @@ class ProviderProfile:
     default_role: str = "direct"  # "direct" | "slurm_login"
     default_user: str = "root"
     default_port: int = 22
-    default_auth_type: str = "key"  # "key" | "password_env" | "ssh_config"
+    default_auth_type: str = "key"  # "key" | "password_env" | "ssh_config" | "colab_cli" | "compshare_cli"
     default_identity_file: str | None = None
     default_password_env_var: str | None = None
     default_proxy_jump: str | None = None
@@ -106,13 +107,13 @@ class ComputeNode:
     host: str
     user: str = "root"
     port: int = 22
-    auth_type: str = "key"  # "key" | "password_env" | "ssh_config"
+    auth_type: str = "key"  # "key" | "password_env" | "ssh_config" | "colab_cli" | "compshare_cli"
     identity_file: str | None = None
     password_env_var: str | None = None
     proxy_jump: str | None = None
     ssh_config_alias: str | None = None
     role: str = "direct"  # "direct" | "slurm_login"
-    provider: str = "custom"  # "autodl" | "runpod" | "vastai" | "lambda" | "slurm" | "custom"
+    provider: str = "custom"  # Built-in or custom provider ID.
     workdir: str = "~/workspace"
     tags: list[str] = field(default_factory=list)
     cost_policy: CostPolicy = field(default_factory=CostPolicy)
@@ -136,6 +137,27 @@ class ComputeNode:
         lifecycle = LifecyclePolicy.from_dict(raw.pop("lifecycle", None))
         valid = _normalize_ownership_dict({k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
         return cls(cost_policy=cost, lifecycle=lifecycle, **valid)
+
+
+_COMPSHARE_ID = re.compile(r"(?:cpod|uhost)-[A-Za-z0-9][A-Za-z0-9-]{0,62}")
+
+
+def is_compshare_node(node: ComputeNode) -> bool:
+    """Recognize partial records too. Never pass a CompShare target to ordinary SSH."""
+    return (node.provider == "compshare" or node.auth_type == "compshare_cli"
+            or any(isinstance(v, str) and _COMPSHARE_ID.fullmatch(v)
+                   for v in (node.host, node.ssh_config_alias)))
+
+
+def compshare_instance_id(node: ComputeNode) -> str:
+    """Only the official CLI may resolve the endpoint and credentials."""
+    if (node.provider != "compshare" or node.auth_type != "compshare_cli"
+            or node.role != "direct" or not isinstance(node.host, str)
+            or not _COMPSHARE_ID.fullmatch(node.host) or node.ssh_config_alias != node.host
+            or node.user != "root" or node.port != 22 or node.proxy_jump or node.extra_ssh_opts
+            or node.identity_file or node.password_env_var):
+        raise ValueError("Expected an unambiguous CompShare CLI instance without SSH overrides")
+    return node.host
 
 
 @dataclass
@@ -166,13 +188,15 @@ class GpuTelemetry:
     temperature_c: float = 0.0
     power_draw_w: float = 0.0
     power_limit_w: float = 0.0
+    idle_metrics_known: bool = True  # Preserve N/A separately from legacy numeric display defaults.
 
     @property
     def memory_free_mib(self) -> float:
         return max(0.0, self.memory_total_mib - self.memory_used_mib)
 
     def is_idle(self, util_threshold: float = 5.0, mem_threshold_mib: float = 512.0) -> bool:
-        return self.utilization_gpu_pct <= util_threshold and self.memory_used_mib <= mem_threshold_mib
+        return (self.idle_metrics_known and 0 <= self.utilization_gpu_pct <= util_threshold
+                and 0 <= self.memory_used_mib <= mem_threshold_mib)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -257,6 +281,7 @@ class RemoteJob:
     owner_agent: str = ""
     workspace_id: str = "public"
     visibility: str = "public"  # "public" | "private"
+    provider_instance_id: str | None = None  # Bind cloud jobs even if the alias is removed and reused.
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 from octopus.filelock import interprocess_lock
-from octopus.models import ComputeNode
+from octopus.models import ComputeNode, compshare_instance_id, is_compshare_node
 from octopus.ssh_parser import parse_ssh_config
 
 
@@ -100,6 +100,17 @@ class NodeRegistry:
     def upsert_node(self, node: ComputeNode) -> ComputeNode:
         with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
+            existing = nodes.get(node.node_id)
+            if is_compshare_node(node):
+                compshare_instance_id(node)
+                if any(other.node_id != node.node_id and is_compshare_node(other) and other.host == node.host
+                       for other in nodes.values()):
+                    raise ValueError("This CompShare instance already has a registered node")
+                if node.lifecycle.auto_shutdown_on_idle or node.lifecycle.local_release_hook:
+                    raise ValueError("CompShare does not support automatic shutdown hooks")
+            if existing and (is_compshare_node(existing) or is_compshare_node(node)):
+                if compshare_instance_id(existing) != compshare_instance_id(node):
+                    raise ValueError("Refusing to repoint a CompShare node at a different instance")
             nodes[node.node_id] = node
             self._save_unlocked(nodes)
             return node
@@ -137,6 +148,9 @@ class NodeRegistry:
         with self._lock, interprocess_lock(self.lock_path):
             nodes = self._load_unlocked()
             for node in parsed_nodes:
+                existing = nodes.get(node.node_id)
+                if is_compshare_node(node) or (existing and is_compshare_node(existing)):
+                    raise ValueError("SSH import cannot register or replace a CompShare CLI node")
                 nodes[node.node_id] = node
             self._save_unlocked(nodes)
         return parsed_nodes

@@ -1,4 +1,4 @@
-"""Re-entrant cross-process POSIX file locking for shared Octopus persistence directories.
+"""Re-entrant cross-process file locking for shared Octopus persistence directories.
 
 Multiple concurrent `octopus-mcp` and `octopus-web` OS processes may share a single
 `--data-dir` (e.g., `~/.octopus` across Antigravity, Codex/GPT, Claude Code, and the
@@ -26,6 +26,9 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+
+if os.name == "nt":  # pragma: no cover - Windows runners
+    import msvcrt
 
 _REGISTRY_GUARD = threading.Lock()
 _PATH_RLOCKS: dict[str, threading.RLock] = {}
@@ -71,6 +74,10 @@ def interprocess_lock(lock_path: str | Path) -> Iterator[Path]:
             opened_fd = os.open(key, os.O_CREAT | os.O_RDWR, 0o600)
             if fcntl is not None:
                 fcntl.flock(opened_fd, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                # Each new descriptor starts at offset zero. Windows permits
+                # locking a byte beyond EOF, so the lock file can remain empty.
+                msvcrt.locking(opened_fd, msvcrt.LK_LOCK, 1)
             fds[key] = opened_fd
             entered_outer = True
 
@@ -86,6 +93,8 @@ def interprocess_lock(lock_path: str | Path) -> Iterator[Path]:
                     try:
                         if fcntl is not None:
                             fcntl.flock(active_fd, fcntl.LOCK_UN)
+                        elif os.name == "nt":
+                            msvcrt.locking(active_fd, msvcrt.LK_UNLCK, 1)
                     finally:
                         os.close(active_fd)
     except BaseException:

@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import urllib.parse
 
-from octopus.models import ComputeNode
+from octopus.models import ComputeNode, is_compshare_node
 
 # OpenSSH short options that take a separate argument (excluding -p, -i, -J, -l, -o handled explicitly)
 _SSH_OPTS_TAKING_ARG = frozenset(
@@ -296,6 +297,19 @@ def parse_ssh_config(config_text: str) -> list[ComputeNode]:
     return nodes
 
 
+def ssh_executable() -> str:
+    """Use the system client, including Windows' optional OpenSSH feature."""
+    if os.name != "nt":
+        return "/usr/bin/ssh"
+    system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe")
+    if os.path.isfile(system):
+        return system
+    client = shutil.which("ssh.exe")
+    if not client:
+        raise RuntimeError("Windows OpenSSH client unavailable")
+    return client
+
+
 def build_ssh_argv(
     node: ComputeNode,
     remote_cmd: str | None = None,
@@ -304,9 +318,13 @@ def build_ssh_argv(
     port_forwards: list[tuple[int, str, int]] | None = None,
     background_no_cmd: bool = False,
 ) -> list[str]:
-    """Construct canonical /usr/bin/ssh argv for a ComputeNode."""
+    """Construct system OpenSSH argv for a ComputeNode."""
+    if node.auth_type.startswith("source:"):
+        raise ValueError("Source plugins cannot use raw SSH aliases")
+    if is_compshare_node(node):
+        raise ValueError("CompShare nodes require the provider CLI, including for connections")
     argv: list[str] = [
-        "/usr/bin/ssh",
+        ssh_executable(),
         "-o",
         "ConnectTimeout=10",
         "-o",
@@ -317,7 +335,7 @@ def build_ssh_argv(
         "ServerAliveCountMax=3",
     ]
 
-    if control_dir:
+    if control_dir and os.name == "posix":
         expanded_ctl = os.path.expanduser(str(control_dir))
         argv.extend(
             [

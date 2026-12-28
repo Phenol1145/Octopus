@@ -15,7 +15,7 @@ import threading
 import urllib.parse
 
 from octopus.filelock import interprocess_lock
-from octopus.models import ComputeNode, ProviderProfile
+from octopus.models import ComputeNode, ProviderProfile, compshare_instance_id, is_compshare_node
 from octopus.registry import NodeRegistry
 
 _SSH_OPTS_TAKING_ARG = frozenset(
@@ -132,6 +132,21 @@ BUILTIN_PROVIDERS: dict[str, ProviderProfile] = {
         default_hourly_rate=0.0,
         default_shutdown_command="sudo -n shutdown -h now || shutdown -h now",
         description="Lambda Cloud GPU VMs (USD)",
+    ),
+    "compshare": ProviderProfile(
+        provider_id="compshare",
+        display_name="CompShare · 优云智算",
+        builtin=True,
+        category="cloud",
+        form_mode="direct_ssh",
+        host_patterns=["cpod-*", "uhost-*"],
+        default_role="direct",
+        default_auth_type="compshare_cli",
+        default_workdir="/workspace",
+        default_currency="CNY",
+        default_billing_mode="per_instance",
+        default_shutdown_command="",
+        description="Existing CompShare instance ID. Credentials are managed by compshare-cli.",
     ),
     "colab": ProviderProfile(
         provider_id="colab",
@@ -525,6 +540,13 @@ class ProviderRegistry:
                 node.lifecycle.auto_shutdown_on_idle = bool(prof.default_auto_shutdown_on_idle)
             if "shutdown_command" not in explicit:
                 node.lifecycle.shutdown_command = prof.default_shutdown_command
+
+        if is_compshare_node(node):
+            if node.ssh_config_alias is None:
+                node.ssh_config_alias = node.host
+            compshare_instance_id(node)
+            if node.lifecycle.auto_shutdown_on_idle or node.lifecycle.shutdown_command or node.lifecycle.local_release_hook:
+                raise ValueError("Generic shutdown hooks are disabled for CompShare")
 
         return node
 

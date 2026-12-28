@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
+import shutil
 import shlex
 import tempfile
 import time
 from typing import Any
 
-from octopus.models import ComputeNode
+from octopus.models import ComputeNode, compshare_instance_id, is_compshare_node
+from octopus.ssh_parser import ssh_executable
 
 DEFAULT_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -79,7 +83,11 @@ def _quote_remote_path(path: str) -> str:
 
 
 def _build_ssh_base_argv(node: ComputeNode, control_dir: str | None = None) -> list[str]:
-    ssh_cmd: list[str] = ["/usr/bin/ssh"]
+    if node.auth_type.startswith("source:"):
+        raise ValueError("Source plugins cannot use raw SSH aliases")
+    if is_compshare_node(node):
+        raise ValueError("CompShare transfers require the provider CLI")
+    ssh_cmd: list[str] = [ssh_executable()]
     use_alias = node.auth_type == "ssh_config" and bool(node.ssh_config_alias)
     if not use_alias:
         ssh_cmd.extend(["-p", str(node.port)])
@@ -90,7 +98,7 @@ def _build_ssh_base_argv(node: ComputeNode, control_dir: str | None = None) -> l
     ssh_cmd.extend(["-o", "StrictHostKeyChecking=accept-new"])
     if node.auth_type != "password_env":
         ssh_cmd.extend(["-o", "BatchMode=yes"])
-    if control_dir:
+    if control_dir and os.name == "posix":
         expanded_ctl = os.path.expanduser(control_dir)
         if len(expanded_ctl) + 60 >= 100:
             expanded_ctl = f"/tmp/oct-ctl-{os.getuid()}"
@@ -132,7 +140,8 @@ def build_rsync_argv(
         raise ValueError(f"direction must be 'push' or 'pull', got {direction!r}")
 
     active_excludes = list(DEFAULT_EXCLUDES) if excludes is None else list(excludes)
-    argv: list[str] = ["/usr/bin/rsync", "-az", "--partial"]
+    rsync = "/usr/bin/rsync" if os.name == "posix" else (shutil.which("rsync") or "rsync")
+    argv: list[str] = [rsync, "-az", "--partial"]
     if delete:
         argv.append("--delete")
     if dry_run:
@@ -276,6 +285,64 @@ def _needs_tar_fallback(exit_code: int, stderr: str) -> bool:
     return "rsync: command not found" in lowered or "rsync: not found" in lowered
 
 
+def _protected_path(path: PurePosixPath | Path) -> bool:
+    private = {".config", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git", ".codex",
+               "id_ed25519", "id_rsa", "id_ecdsa", "id_dsa", "credentials.json"}
+    return any(p in private or p == ".env" or p.startswith(".env.") or p.endswith((".key", ".pem"))
+               for p in (part.lower() for part in path.parts))
+
+
+async def _compshare_copy(node: ComputeNode, local_path: str, remote_path: str,
+                          direction: str, dry_run: bool, timeout: float) -> dict[str, Any]:
+    """Copy a single file. No recursion, deletion, implicit rsync or shell fallback."""
+    from octopus import compshare
+
+    target = compshare_instance_id(node)
+    root, remote = PurePosixPath(node.workdir), PurePosixPath(remote_path)
+    if (not math.isfinite(timeout) or timeout <= 0
+            or not re.fullmatch(r"/[A-Za-z0-9_./+-]+", remote_path)
+            or remote_path != str(remote) or ".." in remote.parts or remote == root
+            or not root.is_relative_to("/workspace") or not remote.is_relative_to(root)
+            or _protected_path(remote)):
+        raise ValueError("Use an absolute CompShare file path under the configured /workspace directory")
+    local = Path(local_path).expanduser()
+    root_dir = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "compshare"
+    config = Path(os.environ.get("COMPSHARE_CONFIG_FILE") or root_dir / "config.json").expanduser()
+    cache = Path(os.environ.get("COMPSHARE_SSH_CACHE_FILE") or config.with_name("ssh-cache.json")).expanduser()
+    for private in (config, cache):
+        if local.resolve() == private.resolve() or (private.exists() and local.exists() and private.samefile(local)):
+            raise ValueError("Cannot transfer CompShare credentials")
+    if (not local.name or ".." in local.parts or local.is_symlink()
+            or _protected_path(local) or _protected_path(local.resolve())):
+        raise ValueError("Unsafe local file path for CompShare")
+    upload = direction == "push"
+    if upload and not local.is_file():
+        raise ValueError("CompShare upload requires a regular file. Package directories first")
+    if not upload and (local.exists() or not local.parent.is_dir()):
+        raise ValueError("CompShare download requires a new filename in an existing directory")
+
+    start = time.monotonic()
+    code, message = 0, ""
+    try:
+        if not dry_run:
+            if upload:
+                await compshare.copy(target, local, remote_path, upload=True, timeout=timeout)
+            else:
+                # Do not publish a partial download or overwrite a racing writer.
+                with tempfile.TemporaryDirectory(dir=local.parent) as temp:
+                    staged = Path(temp) / "download"
+                    await compshare.copy(target, staged, remote_path, upload=False, timeout=timeout)
+                    if staged.is_symlink() or not staged.is_file():
+                        raise ValueError("CompShare download must be a single regular file")
+                    os.link(staged, local)
+    except TimeoutError:
+        code, message = 124, "CompShare transfer timeout. Check remote status before retrying."
+    except (compshare.CompShareError, OSError):
+        code, message = 1, "CompShare transfer could not be verified"
+    return dict(ok=code == 0, method="compshare_cli", direction=direction, dry_run=dry_run,
+                exit_code=code, stdout="", stderr=message, duration_sec=round(time.monotonic()-start, 4))
+
+
 async def sync_files(
     node: ComputeNode,
     local_path: str,
@@ -291,6 +358,21 @@ async def sync_files(
     """Synchronize files via rsync, falling back to tar-over-ssh when rsync is unavailable."""
     if direction not in ("push", "pull"):
         raise ValueError(f"direction must be 'push' or 'pull', got {direction!r}")
+
+    if node.auth_type.startswith("source:"):
+        from octopus.sources import require
+
+        if node.auth_type != "source:" + node.provider or delete or excludes:
+            raise ValueError("Invalid source or unsupported sync options")
+        plugin = require(node.provider)
+        if not callable(getattr(plugin, "sync", None)):
+            raise ValueError("This plugin does not support file transfer")
+        return await plugin.sync(node, local_path, remote_path, direction=direction,
+                                 timeout=timeout, dry_run=dry_run)
+    if is_compshare_node(node):
+        if delete or excludes:
+            raise ValueError("CompShare file transfers do not support delete or exclude filters")
+        return await _compshare_copy(node, local_path, remote_path, direction, dry_run, timeout)
 
     active_excludes = list(DEFAULT_EXCLUDES) if excludes is None else list(excludes)
     from octopus.colab import is_colab_cli_node, sync_colab_files
