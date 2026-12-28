@@ -39,7 +39,8 @@ def smoke(tmp):
                         ignore=shutil.ignore_patterns("build", "*.egg-info", "__pycache__"))
 
     env = tmp / "venv"
-    venv.create(env, with_pip=True)
+    # Relocatable CPython builds need the original executable to resolve the stdlib.
+    venv.create(env, with_pip=True, symlinks=os.name != "nt")
     bin_dir = env / ("Scripts" if os.name == "nt" else "bin")
     suffix = ".exe" if os.name == "nt" else ""
     python = bin_dir / ("python" + suffix)

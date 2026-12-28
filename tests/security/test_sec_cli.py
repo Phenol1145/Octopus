@@ -90,6 +90,13 @@ def test_unavailable_plugin_never_reverts_to_ssh(tmp_path, monkeypatch):
         asyncio.run(cli.run(base + ["gpu", "cs"], runner=runner))
     runner.run.assert_not_awaited()
     assert asyncio.run(cli.run(base + ["node", "list"]))["nodes"][0]["node_id"] == "cs"
+    asyncio.run(cli.run(base + ["node", "add", "lab", "ssh", "local-alias"]))
+    runner.run.return_value = CommandResult("lab", "probe", 0, "", "", .01)
+    fleet = asyncio.run(cli.run(base + ["gpu", "--all"], runner=runner))
+    assert [node["node_id"] for node in fleet["nodes"]] == ["lab"]
+    assert fleet["skipped"] == [dict(node_id="cs", source="compshare", reason="source_unavailable")]
+    runner.run.assert_awaited_once()
+    assert runner.run.await_args.args[0].node_id == "lab"
 
 
 def test_new_plugin_can_run_and_cannot_fall_back_to_ssh(tmp_path, monkeypatch):

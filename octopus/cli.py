@@ -563,10 +563,17 @@ class Fleet:
             )
             if any(n.role != "direct" for n in nodes):
                 raise UsageError("Use slurm partitions for a login node")
+            ready, skipped = [], []
             for node in nodes:
-                _check_source(node)
-            probes = await probe_fleet(nodes, self.runner, timeout=45)
+                try:
+                    ready.append(_check_source(node))
+                except sources.SourceError:
+                    if not a.all:
+                        raise
+                    skipped.append(dict(node_id=node.node_id, source=_source(node), reason="source_unavailable"))
+            probes = await probe_fleet(ready, self.runner, timeout=45)
             return {
+                "skipped": skipped,
                 "nodes": [
                     dict(
                         node_id=t.node_id,

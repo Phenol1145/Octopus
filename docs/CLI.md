@@ -69,8 +69,8 @@ octopus-cli cost
 Replace the sample targets with existing aliases or IDs. Registration only writes local metadata.
 For a direct hostname instead of an SSH config alias, use `--user USER` and optionally `--port PORT`.
 The CLI does not overwrite an existing name. `--json` produces compact JSON. Keep global options before
-the subcommand. `gpu --all` probes visible direct nodes in parallel. Use a named selection to exclude
-unavailable sources. A Slurm login host has separate queue and partition commands.
+the subcommand. `gpu --all` probes visible direct nodes in parallel. Nodes whose plugins are missing appear under
+`skipped`. An explicit probe of such a node returns an error. A Slurm login host has separate queue and partition commands.
 
 ## CompShare / 优云智算
 
