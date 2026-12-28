@@ -28,7 +28,10 @@ def test_bridge_server_strict_loopback_binding_token_enforcement_and_payload_cap
         assert bound_ip == "127.0.0.1", f"BridgeServer MUST NEVER bind outside loopback, got {bound_ip}"
 
         # Missing, empty, or near-miss tokens must all return 401
-        for bad_headers in ({}, {"X-Octopus-Token": ""}, {"X-Octopus-Token": srv.token[:-1] + "0"}):
+        # A random token can already end in zero. Always change its final digit.
+        near_miss = srv.token[:-1] + ("1" if srv.token.endswith("0") else "0")
+        assert near_miss != srv.token
+        for bad_headers in ({}, {"X-Octopus-Token": ""}, {"X-Octopus-Token": near_miss}):
             code, resp = srv.handle_api_request("GET", "/api/v1/status", bad_headers)
             assert code == 401
             assert resp["ok"] is False
